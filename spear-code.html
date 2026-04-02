@@ -1,0 +1,1765 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Spear Code</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600&display=swap" rel="stylesheet">
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+</head>
+<body style="margin:0;padding:0;background:#0d1117;">
+<div id="root"></div>
+
+<!-- ═══════════════════════════════════════════════════════════════════════
+     SPEAR CODE — PURE JS ENGINE (WebGPU + SpearLLM)
+     All LLM inference powered exclusively by SpearLLM. No external APIs.
+     ═══════════════════════════════════════════════════════════════════════ -->
+<script>
+// ─── WebGPU polyfills ────────────────────────────────────────────────────────
+const GPUShaderStage={VERTEX:1,FRAGMENT:2,COMPUTE:4};
+const GPUBufferUsage={MAP_READ:1,MAP_WRITE:2,COPY_SRC:4,COPY_DST:8,INDEX:16,VERTEX:32,UNIFORM:64,STORAGE:128,INDIRECT:256};
+const GPUMapMode={READ:1,WRITE:2};
+
+// ─── WGSL SHADERS ────────────────────────────────────────────────────────────
+const WGSL=`
+  const TILE:u32=16u;
+  var<workgroup> sA:array<f32,256u>;
+  var<workgroup> sB:array<f32,256u>;
+  struct Dims{M:u32,K:u32,N:u32,_pad:u32}
+  @group(0)@binding(0) var<storage,read>       mA:array<f32>;
+  @group(0)@binding(1) var<storage,read>       mB:array<f32>;
+  @group(0)@binding(2) var<storage,read_write> mC:array<f32>;
+  @group(0)@binding(3) var<uniform>         dims:Dims;
+  @compute @workgroup_size(16,16)
+  fn mm(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_id) lid:vec3<u32>){
+    let row=gid.y;let col=gid.x;let M=dims.M;let K=dims.K;let N=dims.N;
+    var acc:f32=0.0;let nTiles=(K+TILE-1u)/TILE;
+    for(var t=0u;t<nTiles;t++){
+      let ac=t*TILE+lid.x;let br=t*TILE+lid.y;
+      sA[lid.y*TILE+lid.x]=select(0.0,mA[row*K+ac],row<M&&ac<K);
+      sB[lid.y*TILE+lid.x]=select(0.0,mB[br*N+col],br<K&&col<N);
+      workgroupBarrier();
+      for(var k=0u;k<TILE;k++){acc+=sA[lid.y*TILE+k]*sB[k*TILE+lid.x];}
+      workgroupBarrier();
+    }
+    if(row<M&&col<N){mC[row*N+col]=acc;}
+  }
+  @compute @workgroup_size(16,16)
+  fn mmBT(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_id) lid:vec3<u32>){
+    let row=gid.y;let col=gid.x;let M=dims.M;let N=dims.K;let K=dims.N;
+    var acc:f32=0.0;let nTiles=(N+TILE-1u)/TILE;
+    for(var t=0u;t<nTiles;t++){
+      let an=t*TILE+lid.x;let bn=t*TILE+lid.y;
+      sA[lid.y*TILE+lid.x]=select(0.0,mA[row*N+an],row<M&&an<N);
+      sB[lid.y*TILE+lid.x]=select(0.0,mB[col*N+bn],col<K&&bn<N);
+      workgroupBarrier();
+      for(var k=0u;k<TILE;k++){acc+=sA[lid.y*TILE+k]*sB[lid.x*TILE+k];}
+      workgroupBarrier();
+    }
+    if(row<M&&col<K){mC[row*K+col]=acc;}
+  }
+  @compute @workgroup_size(16,16)
+  fn mmAT(@builtin(global_invocation_id) gid:vec3<u32>,@builtin(local_invocation_id) lid:vec3<u32>){
+    let row=gid.y;let col=gid.x;let M=dims.M;let K=dims.K;let N=dims.N;
+    var acc:f32=0.0;let nTiles=(M+TILE-1u)/TILE;
+    for(var t=0u;t<nTiles;t++){
+      let am=t*TILE+lid.y;
+      sA[lid.y*TILE+lid.x]=select(0.0,mA[am*K+row],am<M&&row<K);
+      sB[lid.y*TILE+lid.x]=select(0.0,mB[am*N+col],am<M&&col<N);
+      workgroupBarrier();
+      for(var k=0u;k<TILE;k++){acc+=sA[k*TILE+lid.x]*sB[k*TILE+lid.x];}
+      workgroupBarrier();
+    }
+    if(row<K&&col<N){mC[row*N+col]=acc;}
+  }
+`;
+const WGSL_ADAM=`
+  struct Hp{lr:f32,b1:f32,b2:f32,eps:f32,t:u32,wd:f32,_p1:u32,_p2:u32}
+  @group(0)@binding(0) var<storage,read_write> w:array<f32>;
+  @group(0)@binding(1) var<storage,read>       gr:array<f32>;
+  @group(0)@binding(2) var<storage,read_write> m:array<f32>;
+  @group(0)@binding(3) var<storage,read_write> v:array<f32>;
+  @group(0)@binding(4) var<uniform>            hp:Hp;
+  @compute @workgroup_size(256)
+  fn adamStep(@builtin(global_invocation_id) gid:vec3<u32>){
+    let i=gid.x;if(i>=arrayLength(&w)){return;}
+    let g=gr[i]+hp.wd*w[i];
+    m[i]=hp.b1*m[i]+(1.0-hp.b1)*g;
+    v[i]=hp.b2*v[i]+(1.0-hp.b2)*g*g;
+    let mh=m[i]/(1.0-pow(hp.b1,f32(hp.t)));
+    let vh=v[i]/(1.0-pow(hp.b2,f32(hp.t)));
+    w[i]-=hp.lr*mh/(sqrt(vh)+hp.eps);
+  }
+`;
+
+// ─── GPU ENGINE ──────────────────────────────────────────────────────────────
+class GPUEngine{
+  constructor(){this.device=null;this.ok=false;this.adapterInfo='N/A';this.bgMM=null;this.pipMM=null;this.pipMMBT=null;this.pipMMAT=null;this.bgAdam=null;this.pipAdam=null;}
+  async init(){
+    if(!navigator.gpu)return false;
+    try{
+      const adapter=await navigator.gpu.requestAdapter({powerPreference:'high-performance'});
+      if(!adapter)return false;
+      try{const inf=adapter.info||await adapter.requestAdapterInfo();this.adapterInfo=inf.description||inf.vendor||'WebGPU';}catch(e){this.adapterInfo='WebGPU GPU';}
+      this.device=await adapter.requestDevice({requiredLimits:{maxBufferSize:Math.min(adapter.limits.maxBufferSize,2147483648),maxStorageBufferBindingSize:Math.min(adapter.limits.maxStorageBufferBindingSize,1073741824)}});
+      this._compile();this.ok=true;return true;
+    }catch(e){console.warn('WebGPU init failed:',e);return false;}
+  }
+  _compile(){
+    const d=this.device;
+    const modMM=d.createShaderModule({code:WGSL});
+    this.bgMM=d.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},{binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},{binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},{binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}}]});
+    const plMM=d.createPipelineLayout({bindGroupLayouts:[this.bgMM]});
+    const mk=ep=>d.createComputePipeline({layout:plMM,compute:{module:modMM,entryPoint:ep}});
+    this.pipMM=mk('mm');this.pipMMBT=mk('mmBT');this.pipMMAT=mk('mmAT');
+    const modAdam=d.createShaderModule({code:WGSL_ADAM});
+    this.bgAdam=d.createBindGroupLayout({entries:[{binding:0,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},{binding:1,visibility:GPUShaderStage.COMPUTE,buffer:{type:'read-only-storage'}},{binding:2,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},{binding:3,visibility:GPUShaderStage.COMPUTE,buffer:{type:'storage'}},{binding:4,visibility:GPUShaderStage.COMPUTE,buffer:{type:'uniform'}}]});
+    const plAdam=d.createPipelineLayout({bindGroupLayouts:[this.bgAdam]});
+    this.pipAdam=d.createComputePipeline({layout:plAdam,compute:{module:modAdam,entryPoint:'adamStep'}});
+  }
+  mkBuf(sz,data,usage){const u=usage||(GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_DST|GPUBufferUsage.COPY_SRC);const b=this.device.createBuffer({size:Math.max(sz,16),usage:u});if(data)this.device.queue.writeBuffer(b,0,data);return b;}
+  mkUniform(data){const b=this.device.createBuffer({size:Math.max(data.byteLength,16),usage:GPUBufferUsage.UNIFORM|GPUBufferUsage.COPY_DST});this.device.queue.writeBuffer(b,0,data);return b;}
+  async readBuf(buf,off,sz){const s=this.device.createBuffer({size:sz,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});const e=this.device.createCommandEncoder();e.copyBufferToBuffer(buf,off,s,0,sz);this.device.queue.submit([e.finish()]);await s.mapAsync(GPUMapMode.READ);const r=new Float32Array(s.getMappedRange().slice());s.unmap();s.destroy();return r;}
+  writeBuf(buf,data,off){this.device.queue.writeBuffer(buf,off||0,data);}
+  _dispMM(enc,pip,bA,bB,bC,M,K,N,outM,outN){const d=this.mkUniform(new Uint32Array([M,K,N,0]));const bg=this.device.createBindGroup({layout:this.bgMM,entries:[{binding:0,resource:{buffer:bA}},{binding:1,resource:{buffer:bB}},{binding:2,resource:{buffer:bC}},{binding:3,resource:{buffer:d}}]});const p=enc.beginComputePass();p.setPipeline(pip);p.setBindGroup(0,bg);p.dispatchWorkgroups(Math.ceil(outN/16),Math.ceil(outM/16));p.end();return d;}
+  async gpuMM(xCPU,wBuf,M,K,outD){const bX=this.mkBuf(xCPU.byteLength,xCPU);const bY=this.mkBuf(M*outD*4);const enc=this.device.createCommandEncoder();const bd=this._dispMM(enc,this.pipMMBT,bX,wBuf,bY,M,K,outD,M,outD);this.device.queue.submit([enc.finish()]);const r=await this.readBuf(bY,0,M*outD*4);bX.destroy();bY.destroy();bd.destroy();return r;}
+  async gpuMM2(xCPU,wB1,wB2,M,K,oD1,oD2){const bX=this.mkBuf(xCPU.byteLength,xCPU);const bY1=this.mkBuf(M*oD1*4),bY2=this.mkBuf(M*oD2*4);const enc=this.device.createCommandEncoder();const bd1=this._dispMM(enc,this.pipMMBT,bX,wB1,bY1,M,K,oD1,M,oD1);const bd2=this._dispMM(enc,this.pipMMBT,bX,wB2,bY2,M,K,oD2,M,oD2);this.device.queue.submit([enc.finish()]);const[r1,r2]=await Promise.all([this.readBuf(bY1,0,M*oD1*4),this.readBuf(bY2,0,M*oD2*4)]);[bX,bY1,bY2,bd1,bd2].forEach(b=>b.destroy());return[r1,r2];}
+  dispAdam(enc,bW,bG,bM,bV,lr,b1,b2,eps,t,wd){const ab=new ArrayBuffer(32);const af=new Float32Array(ab),au=new Uint32Array(ab);af[0]=lr;af[1]=b1;af[2]=b2;af[3]=eps;au[4]=t;af[5]=wd;const bH=this.mkUniform(new Uint8Array(ab));const bg=this.device.createBindGroup({layout:this.bgAdam,entries:[{binding:0,resource:{buffer:bW}},{binding:1,resource:{buffer:bG}},{binding:2,resource:{buffer:bM}},{binding:3,resource:{buffer:bV}},{binding:4,resource:{buffer:bH}}]});const p=enc.beginComputePass();p.setPipeline(this.pipAdam);p.setBindGroup(0,bg);p.dispatchWorkgroups(Math.ceil(bW.size/4/256));p.end();return bH;}
+}
+const GPU=new GPUEngine();
+
+// ─── VERSION CONFIGS ─────────────────────────────────────────────────────────
+const WARMUP_RATIO=0.06;
+const VOCAB_TARGET=2048;
+const VERSION_CONFIGS={
+  s:{ver:'s',N_LAYERS:8,N_HEADS:8,D_MODEL:512,CTX_LEN:96,TOTAL_STEPS:4000,BASE_LR:5e-4,MIN_LR:5e-5,label:'26M params',color:'#4dd9c0'},
+  m:{ver:'m',N_LAYERS:16,N_HEADS:16,D_MODEL:1024,CTX_LEN:96,TOTAL_STEPS:6000,BASE_LR:2e-4,MIN_LR:2e-5,label:'202M params',color:'#a78bfa'},
+  l:{ver:'l',N_LAYERS:24,N_HEADS:16,D_MODEL:1024,CTX_LEN:128,TOTAL_STEPS:10000,BASE_LR:1e-4,MIN_LR:1e-5,label:'303M params',color:'#f59e0b'},
+};
+function makeFullCfg(vc){return{...vc,D_HEAD:Math.floor(vc.D_MODEL/vc.N_HEADS),D_FF:Math.floor(vc.D_MODEL*8/3/64)*64};}
+function getLR(step,cfg){const{TOTAL_STEPS:TS,BASE_LR,MIN_LR}=cfg;const wu=Math.floor(TS*WARMUP_RATIO);if(step<wu)return BASE_LR*(step+1)/wu;const p=(step-wu)/Math.max(TS-wu,1);return MIN_LR+(BASE_LR-MIN_LR)*0.5*(1+Math.cos(Math.PI*p));}
+
+// ─── CPU MATH ────────────────────────────────────────────────────────────────
+function randn(n,s){const a=new Float32Array(n);for(let i=0;i<n-1;i+=2){const u=Math.random()+1e-12,v=Math.random(),m=s*Math.sqrt(-2*Math.log(u));a[i]=m*Math.cos(2*Math.PI*v);a[i+1]=m*Math.sin(2*Math.PI*v);}return a;}
+function zeros(n){return new Float32Array(n);}
+function softmax(x,len){len=len||x.length;let mx=x[0];for(let i=1;i<len;i++)if(x[i]>mx)mx=x[i];let s=0;const o=new Float32Array(len);for(let i=0;i<len;i++){o[i]=Math.exp(x[i]-mx);s+=o[i];}const inv=1/s;for(let i=0;i<len;i++)o[i]*=inv;return o;}
+function rmsnormFwd(x,g,eps){eps=eps||1e-6;const n=x.length;let ss=0;for(let i=0;i<n;i++)ss+=x[i]*x[i];const inv=1/Math.sqrt(ss/n+eps);const out=new Float32Array(n),xn=new Float32Array(n);for(let i=0;i<n;i++){xn[i]=x[i]*inv;out[i]=xn[i]*g[i];}return{out,cache:{xn,inv}};}
+function rmsnormBwd(dout,cache,g){const{xn,inv}=cache;const n=dout.length;const dg=new Float32Array(n),dxn=new Float32Array(n);for(let i=0;i<n;i++){dg[i]=dout[i]*xn[i];dxn[i]=dout[i]*g[i];}let dot=0;for(let i=0;i<n;i++)dot+=dxn[i]*xn[i];dot/=n;const dx=new Float32Array(n);for(let i=0;i<n;i++)dx[i]=inv*(dxn[i]-xn[i]*dot);return{dx,dg};}
+function buildRope(maxS,dh){const h=dh>>1,cos=new Float32Array(maxS*h),sin=new Float32Array(maxS*h);for(let p=0;p<maxS;p++)for(let i=0;i<h;i++){const th=p/Math.pow(10000,(2*i)/dh);cos[p*h+i]=Math.cos(th);sin[p*h+i]=Math.sin(th);}return{cos,sin,h};}
+function applyRope(x,pos,rope){const{cos,sin,h}=rope;const o=new Float32Array(x.length);for(let i=0;i<h;i++){const c=cos[pos*h+i],s=sin[pos*h+i];o[i]=x[i]*c-x[i+h]*s;o[i+h]=x[i]*s+x[i+h]*c;}return o;}
+function applyRopeBwd(dx,pos,rope){const{cos,sin,h}=rope;const o=new Float32Array(dx.length);for(let i=0;i<h;i++){const c=cos[pos*h+i],s=sin[pos*h+i];o[i]=dx[i]*c+dx[i+h]*s;o[i+h]=-dx[i]*s+dx[i+h]*c;}return o;}
+function silu(x){return x/(1+Math.exp(-x));}
+function siluBwd(x){const s=1/(1+Math.exp(-x));return s*(1+x*(1-s));}
+function linearFwd(x,W,T,iD,oD){const y=new Float32Array(T*oD);for(let t=0;t<T;t++)for(let o=0;o<oD;o++){let s=0;for(let i=0;i<iD;i++)s+=x[t*iD+i]*W[o*iD+i];y[t*oD+o]=s;}return y;}
+function linearBwdX(dy,W,T,iD,oD){const dx=new Float32Array(T*iD);for(let t=0;t<T;t++)for(let o=0;o<oD;o++){const d=dy[t*oD+o];if(d===0)continue;for(let i=0;i<iD;i++)dx[t*iD+i]+=W[o*iD+i]*d;}return dx;}
+function linearBwdW(dy,x,T,iD,oD){const dW=new Float32Array(oD*iD);for(let t=0;t<T;t++)for(let o=0;o<oD;o++){const d=dy[t*oD+o];if(d===0)continue;for(let i=0;i<iD;i++)dW[o*iD+i]+=x[t*iD+i]*d;}return dW;}
+
+// ─── CPU MODEL ───────────────────────────────────────────────────────────────
+function cpuCreateModel(vc,V){
+  const cfg=makeFullCfg(vc);
+  const{D_MODEL:D,D_FF:F,N_LAYERS,N_HEADS:H,D_HEAD:Dh,CTX_LEN}=cfg;
+  const rope=buildRope(CTX_LEN,Dh);
+  const zs=n=>({m:zeros(n),v:zeros(n)});
+  const blocks=Array.from({length:N_LAYERS},()=>({g_attn:new Float32Array(D).fill(1),Wq:randn(H*Dh*D,0.02),Wk:randn(H*Dh*D,0.02),Wv:randn(H*Dh*D,0.02),Wo:randn(D*H*Dh,0.02),g_ffn:new Float32Array(D).fill(1),W1:randn(F*D,0.02),W3:randn(F*D,0.02),W2:randn(D*F,0.02)}));
+  return{cfg,rope,V,E:randn(V*D,Math.sqrt(1/D)),g_final:new Float32Array(D).fill(1),blocks,step:0,trainedSteps:0,adam:{E:zs(V*D),g_final:zs(D),blocks:blocks.map(()=>({g_attn:zs(D),Wq:zs(H*Dh*D),Wk:zs(H*Dh*D),Wv:zs(H*Dh*D),Wo:zs(D*H*Dh),g_ffn:zs(D),W1:zs(F*D),W3:zs(F*D),W2:zs(D*F)}))}};
+}
+
+// ─── GPU MODEL ───────────────────────────────────────────────────────────────
+class GpuModel{
+  constructor(cpu){this.cpu=cpu;this.cfg=cpu.cfg;this.wBufs={};this.gBufs={};this.aBufs={};this._upload();}
+  _n(l,k){return l===null?k:'l'+l+'_'+k;}
+  _reg(name,arr){const n=arr.length;this.wBufs[name]=GPU.mkBuf(n*4,arr);this.gBufs[name]=GPU.mkBuf(n*4);this.aBufs[name]={m:GPU.mkBuf(n*4),v:GPU.mkBuf(n*4)};}
+  _upload(){
+    const{N_LAYERS}=this.cfg;
+    this._reg('E',this.cpu.E);this._reg('gf',this.cpu.g_final);
+    for(let l=0;l<N_LAYERS;l++){const bl=this.cpu.blocks[l];for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])this._reg(this._n(l,k),bl[k]);}
+  }
+  writeGrads(grads){
+    const{N_LAYERS}=this.cfg;
+    GPU.writeBuf(this.gBufs['E'],grads.E);GPU.writeBuf(this.gBufs['gf'],grads.g_final);
+    for(let l=0;l<N_LAYERS;l++){const gl=grads.blocks[l];for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])GPU.writeBuf(this.gBufs[this._n(l,k)],gl[k]);}
+  }
+  async syncToCPU(){
+    const{D_MODEL:D,N_LAYERS,N_HEADS:H,D_HEAD:Dh,D_FF:F}=this.cfg;const V=this.cpu.V;
+    this.cpu.E=await GPU.readBuf(this.wBufs['E'],0,V*D*4);
+    this.cpu.g_final=await GPU.readBuf(this.wBufs['gf'],0,D*4);
+    for(let l=0;l<N_LAYERS;l++){const bl=this.cpu.blocks[l];
+      for(const[k,sz]of[['g_attn',D],['Wq',H*Dh*D],['Wk',H*Dh*D],['Wv',H*Dh*D],['Wo',D*H*Dh],['g_ffn',D],['W1',F*D],['W3',F*D],['W2',D*F]])
+        bl[k]=await GPU.readBuf(this.wBufs[this._n(l,k)],0,sz*4);}
+    this._cpuSynced=true;
+  }
+  async exportWeightsBuffer(){
+    const{D_MODEL:D,N_LAYERS,N_HEADS:H,D_HEAD:Dh,D_FF:F}=this.cfg;const V=this.cpu.V;
+    const layout=[['E',V*D],['gf',D]];
+    for(let l=0;l<N_LAYERS;l++){for(const[k,sz]of[['g_attn',D],['Wq',H*Dh*D],['Wk',H*Dh*D],['Wv',H*Dh*D],['Wo',D*H*Dh],['g_ffn',D],['W1',F*D],['W3',F*D],['W2',D*F]])layout.push([this._n(l,k),sz]);}
+    const totalBytes=layout.reduce((s,[,n])=>s+n*4,0);
+    const staging=GPU.device.createBuffer({size:totalBytes,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+    const enc=GPU.device.createCommandEncoder();
+    let byteOff=0;
+    for(const[name,n]of layout){enc.copyBufferToBuffer(this.wBufs[name],0,staging,byteOff,n*4);byteOff+=n*4;}
+    GPU.device.queue.submit([enc.finish()]);
+    await staging.mapAsync(GPUMapMode.READ);
+    const result=staging.getMappedRange().slice(0);
+    staging.unmap();staging.destroy();
+    const view=new Float32Array(result);
+    let off=0;
+    for(const[name,n]of layout){const slice=view.subarray(off,off+n);if(name==='E')this.cpu.E=new Float32Array(slice);else if(name==='gf')this.cpu.g_final=new Float32Array(slice);else{const m=name.match(/^l(\d+)_(.+)$/);if(m)this.cpu.blocks[+m[1]][m[2]]=new Float32Array(slice);}off+=n;}
+    this._cpuSynced=true;
+    return{buffer:result,layout};
+  }
+  adamStep(lr,t){
+    const enc=GPU.device.createCommandEncoder();const temps=[];
+    const run=name=>temps.push(GPU.dispAdam(enc,this.wBufs[name],this.gBufs[name],this.aBufs[name].m,this.aBufs[name].v,lr,0.9,0.999,1e-8,t,0.01));
+    run('E');run('gf');
+    const{N_LAYERS}=this.cfg;
+    for(let l=0;l<N_LAYERS;l++)for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])run(this._n(l,k));
+    GPU.device.queue.submit([enc.finish()]);
+    setTimeout(()=>temps.forEach(b=>b.destroy()),100);
+  }
+  destroy(){
+    if(this._destroyed)return;this._destroyed=true;
+    const safe=b=>{try{if(b&&!b._df){b._df=true;b.destroy();}}catch(e){}};
+    for(const b of Object.values(this.wBufs))safe(b);
+    for(const b of Object.values(this.gBufs))safe(b);
+    for(const{m,v}of Object.values(this.aBufs)){safe(m);safe(v);}
+    if(GPU.device){try{GPU.device.queue.onSubmittedWorkDone().catch(()=>{});}catch(e){}}
+    this.wBufs={};this.gBufs={};this.aBufs={};
+  }
+  async forwardGPU(tokens){
+    const{cfg,cpu}=this;const{D_MODEL:D,D_FF:F,N_LAYERS,N_HEADS:H,D_HEAD:Dh}=cfg;
+    const T=tokens.length,V=cpu.V;
+    let x=new Float32Array(T*D);
+    for(let t=0;t<T;t++)for(let d=0;d<D;d++)x[t*D+d]=cpu.E[tokens[t]*D+d];
+    const blockCaches=[];
+    for(let l=0;l<N_LAYERS;l++){
+      const bl=cpu.blocks[l],cache={};
+      const rn1c=[],xn1=new Float32Array(T*D);
+      for(let t=0;t<T;t++){const{out,cache:c}=rmsnormFwd(x.slice(t*D,(t+1)*D),bl.g_attn);for(let d=0;d<D;d++)xn1[t*D+d]=out[d];rn1c.push(c);}
+      cache.rn1c=rn1c;cache.xn1=xn1;
+      const HxDh=H*Dh;
+      const[q_flat,k_flat]=await GPU.gpuMM2(xn1,this.wBufs[this._n(l,'Wq')],this.wBufs[this._n(l,'Wk')],T,D,HxDh,HxDh);
+      const v_flat=await GPU.gpuMM(xn1,this.wBufs[this._n(l,'Wv')],T,D,HxDh);
+      cache.q_flat=q_flat;cache.k_flat=k_flat;cache.v_flat=v_flat;
+      const q_rope=new Float32Array(T*HxDh),k_rope=new Float32Array(T*HxDh);
+      for(let t=0;t<T;t++)for(let h=0;h<H;h++){const off=t*HxDh+h*Dh;const qr=applyRope(q_flat.slice(off,off+Dh),t,cpu.rope);const kr=applyRope(k_flat.slice(off,off+Dh),t,cpu.rope);for(let d=0;d<Dh;d++){q_rope[off+d]=qr[d];k_rope[off+d]=kr[d];}}
+      cache.q_rope=q_rope;cache.k_rope=k_rope;
+      const attnOut=new Float32Array(T*D),hCaches=[],sc=1/Math.sqrt(Dh);
+      for(let h=0;h<H;h++){const attnW=new Float32Array(T*T),attnPs=[];for(let i=0;i<T;i++){const row=new Float32Array(i+1);for(let j=0;j<=i;j++){let s=0;const qi=i*HxDh+h*Dh,kj=j*HxDh+h*Dh;for(let d=0;d<Dh;d++)s+=q_rope[qi+d]*k_rope[kj+d];row[j]=s*sc;}const p=softmax(row);attnPs.push(p);for(let j=0;j<=i;j++)attnW[i*T+j]=p[j];}for(let i=0;i<T;i++)for(let d=0;d<Dh;d++){let s=0;for(let j=0;j<=i;j++)s+=attnW[i*T+j]*v_flat[j*HxDh+h*Dh+d];attnOut[i*D+h*Dh+d]=s;}hCaches.push({attnW,attnPs});}
+      cache.attnOut=attnOut;cache.hCaches=hCaches;
+      const attnProj=await GPU.gpuMM(attnOut,this.wBufs[this._n(l,'Wo')],T,HxDh,D);cache.attnProj=attnProj;
+      const x1=new Float32Array(T*D);for(let i=0;i<T*D;i++)x1[i]=x[i]+attnProj[i];cache.x0=x;cache.x1=x1;
+      const rn2c=[],xn2=new Float32Array(T*D);
+      for(let t=0;t<T;t++){const{out,cache:c}=rmsnormFwd(x1.slice(t*D,(t+1)*D),bl.g_ffn);for(let d=0;d<D;d++)xn2[t*D+d]=out[d];rn2c.push(c);}
+      cache.rn2c=rn2c;cache.xn2=xn2;
+      const[gate_pre,val_pre]=await GPU.gpuMM2(xn2,this.wBufs[this._n(l,'W1')],this.wBufs[this._n(l,'W3')],T,D,F,F);
+      cache.gate_pre=gate_pre;cache.val_pre=val_pre;
+      const gate=new Float32Array(T*F),mid=new Float32Array(T*F);
+      for(let i=0;i<T*F;i++){gate[i]=silu(gate_pre[i]);mid[i]=gate[i]*val_pre[i];}
+      cache.gate=gate;cache.mid=mid;
+      const ffnOut=await GPU.gpuMM(mid,this.wBufs[this._n(l,'W2')],T,F,D);cache.ffnOut=ffnOut;
+      const x2=new Float32Array(T*D);for(let i=0;i<T*D;i++)x2[i]=x1[i]+ffnOut[i];cache.x2=x2;
+      blockCaches.push(cache);x=x2;
+    }
+    const lastRow=x.slice((T-1)*D,T*D);
+    const{out:lnOut,cache:lnCache}=rmsnormFwd(lastRow,cpu.g_final);
+    const logits=new Float32Array(V);for(let v=0;v<V;v++){let s=0;for(let d=0;d<D;d++)s+=lnOut[d]*cpu.E[v*D+d];logits[v]=s;}
+    return{logits,cache:{tokens,blockCaches,lnOut,lnCache,logits}};
+  }
+}
+
+// ─── CPU FORWARD ─────────────────────────────────────────────────────────────
+async function cpuForwardPass(model,tokens){
+  const{cfg,rope}=model,{D_MODEL:D,D_FF:F,N_LAYERS,N_HEADS:H,D_HEAD:Dh}=cfg;
+  const T=tokens.length,V=model.V;
+  let x=new Float32Array(T*D);
+  for(let t=0;t<T;t++)for(let d=0;d<D;d++)x[t*D+d]=model.E[tokens[t]*D+d];
+  const blockCaches=[];
+  for(let l=0;l<N_LAYERS;l++){
+    const bl=model.blocks[l],cache={};
+    const rn1c=[],xn1=new Float32Array(T*D);
+    for(let t=0;t<T;t++){const{out,cache:c}=rmsnormFwd(x.slice(t*D,(t+1)*D),bl.g_attn);for(let d=0;d<D;d++)xn1[t*D+d]=out[d];rn1c.push(c);}
+    cache.rn1c=rn1c;cache.xn1=xn1;
+    const HxDh=H*Dh;
+    const q_flat=linearFwd(xn1,bl.Wq,T,D,HxDh),k_flat=linearFwd(xn1,bl.Wk,T,D,HxDh),v_flat=linearFwd(xn1,bl.Wv,T,D,HxDh);
+    cache.q_flat=q_flat;cache.k_flat=k_flat;cache.v_flat=v_flat;
+    const q_rope=new Float32Array(T*HxDh),k_rope=new Float32Array(T*HxDh);
+    for(let t=0;t<T;t++)for(let h=0;h<H;h++){const off=t*HxDh+h*Dh;const qr=applyRope(q_flat.slice(off,off+Dh),t,rope);const kr=applyRope(k_flat.slice(off,off+Dh),t,rope);for(let d=0;d<Dh;d++){q_rope[off+d]=qr[d];k_rope[off+d]=kr[d];}}
+    cache.q_rope=q_rope;cache.k_rope=k_rope;
+    const attnOut=new Float32Array(T*D),hCaches=[],sc=1/Math.sqrt(Dh);
+    for(let h=0;h<H;h++){const attnW=new Float32Array(T*T),attnPs=[];for(let i=0;i<T;i++){const row=new Float32Array(i+1);for(let j=0;j<=i;j++){let s=0;const qi=i*HxDh+h*Dh,kj=j*HxDh+h*Dh;for(let d=0;d<Dh;d++)s+=q_rope[qi+d]*k_rope[kj+d];row[j]=s*sc;}const p=softmax(row);attnPs.push(p);for(let j=0;j<=i;j++)attnW[i*T+j]=p[j];}for(let i=0;i<T;i++)for(let d=0;d<Dh;d++){let s=0;for(let j=0;j<=i;j++)s+=attnW[i*T+j]*v_flat[j*HxDh+h*Dh+d];attnOut[i*D+h*Dh+d]=s;}hCaches.push({attnW,attnPs});}
+    cache.attnOut=attnOut;cache.hCaches=hCaches;
+    const attnProj=linearFwd(attnOut,bl.Wo,T,HxDh,D);cache.attnProj=attnProj;
+    const x1=new Float32Array(T*D);for(let i=0;i<T*D;i++)x1[i]=x[i]+attnProj[i];cache.x0=x;cache.x1=x1;
+    const rn2c=[],xn2=new Float32Array(T*D);
+    for(let t=0;t<T;t++){const{out,cache:c}=rmsnormFwd(x1.slice(t*D,(t+1)*D),bl.g_ffn);for(let d=0;d<D;d++)xn2[t*D+d]=out[d];rn2c.push(c);}
+    cache.rn2c=rn2c;cache.xn2=xn2;
+    const gate_pre=linearFwd(xn2,bl.W1,T,D,F),val_pre=linearFwd(xn2,bl.W3,T,D,F);
+    cache.gate_pre=gate_pre;cache.val_pre=val_pre;
+    const gate=new Float32Array(T*F),mid=new Float32Array(T*F);
+    for(let i=0;i<T*F;i++){gate[i]=silu(gate_pre[i]);mid[i]=gate[i]*val_pre[i];}
+    cache.gate=gate;cache.mid=mid;
+    const ffnOut=linearFwd(mid,bl.W2,T,F,D);cache.ffnOut=ffnOut;
+    const x2=new Float32Array(T*D);for(let i=0;i<T*D;i++)x2[i]=x1[i]+ffnOut[i];cache.x2=x2;
+    blockCaches.push(cache);x=x2;
+  }
+  const lastRow=x.slice((T-1)*D,T*D);
+  const{out:lnOut,cache:lnCache}=rmsnormFwd(lastRow,model.g_final);
+  const logits=new Float32Array(V);for(let v=0;v<V;v++){let s=0;for(let d=0;d<D;d++)s+=lnOut[d]*model.E[v*D+d];logits[v]=s;}
+  return{logits,cache:{tokens,blockCaches,lnOut,lnCache,logits}};
+}
+
+// ─── CPU BACKWARD ────────────────────────────────────────────────────────────
+function cpuBackward(gpuMdl,fwdCache,target){
+  const{cfg}=gpuMdl;const cpu=gpuMdl.cpu||gpuMdl;
+  const{D_MODEL:D,D_FF:F,N_LAYERS,N_HEADS:H,D_HEAD:Dh}=cfg;
+  const T=fwdCache.tokens.length,V=cpu.V;
+  const probs=softmax(fwdCache.logits);
+  const loss=-Math.log(Math.max(probs[target],1e-10));
+  const dlogits=probs.slice();dlogits[target]-=1;
+  const dE=zeros(V*D),dGf=zeros(D);
+  const dBl=cpu.blocks.map(()=>({g_attn:zeros(D),Wq:zeros(H*Dh*D),Wk:zeros(H*Dh*D),Wv:zeros(H*Dh*D),Wo:zeros(D*H*Dh),g_ffn:zeros(D),W1:zeros(F*D),W3:zeros(F*D),W2:zeros(D*F)}));
+  for(let v=0;v<V;v++)for(let d=0;d<D;d++)dE[v*D+d]+=dlogits[v]*fwdCache.lnOut[d];
+  const dlnOut=zeros(D);for(let d=0;d<D;d++)for(let v=0;v<V;v++)dlnOut[d]+=dlogits[v]*cpu.E[v*D+d];
+  const{dx:dxLast,dg:dgf}=rmsnormBwd(dlnOut,fwdCache.lnCache,cpu.g_final);
+  for(let d=0;d<D;d++)dGf[d]+=dgf[d];
+  let dX=zeros(T*D);for(let d=0;d<D;d++)dX[(T-1)*D+d]=dxLast[d];
+  for(let l=N_LAYERS-1;l>=0;l--){
+    const bl=cpu.blocks[l],bc=fwdCache.blockCaches[l],gbl=dBl[l];
+    const dFFN=dX.slice(),dX1=dX.slice();
+    const dMid=linearBwdX(dFFN,bl.W2,T,F,D);const dW2=linearBwdW(dFFN,bc.mid,T,F,D);for(let i=0;i<D*F;i++)gbl.W2[i]+=dW2[i];
+    const dGate=new Float32Array(T*F),dVal=new Float32Array(T*F);for(let i=0;i<T*F;i++){dGate[i]=dMid[i]*bc.val_pre[i];dVal[i]=dMid[i]*bc.gate[i];}
+    const dGPre=new Float32Array(T*F);for(let i=0;i<T*F;i++)dGPre[i]=dGate[i]*siluBwd(bc.gate_pre[i]);
+    const dxn2a=linearBwdX(dGPre,bl.W1,T,D,F);const dW1=linearBwdW(dGPre,bc.xn2,T,D,F);for(let i=0;i<F*D;i++)gbl.W1[i]+=dW1[i];
+    const dxn2b=linearBwdX(dVal,bl.W3,T,D,F);const dW3=linearBwdW(dVal,bc.xn2,T,D,F);for(let i=0;i<F*D;i++)gbl.W3[i]+=dW3[i];
+    const dxn2=new Float32Array(T*D);for(let i=0;i<T*D;i++)dxn2[i]=dxn2a[i]+dxn2b[i];
+    for(let t=0;t<T;t++){const{dx,dg}=rmsnormBwd(dxn2.slice(t*D,(t+1)*D),bc.rn2c[t],bl.g_ffn);for(let d=0;d<D;d++){dX1[t*D+d]+=dx[d];gbl.g_ffn[d]+=dg[d];}}
+    const dattnProj=dX1.slice(),dX0=dX1.slice();
+    const dattnOut=linearBwdX(dattnProj,bl.Wo,T,H*Dh,D);const dWo=linearBwdW(dattnProj,bc.attnOut,T,H*Dh,D);for(let i=0;i<D*H*Dh;i++)gbl.Wo[i]+=dWo[i];
+    const dq_rope=zeros(T*H*Dh),dk_rope=zeros(T*H*Dh),dv_flat=zeros(T*H*Dh);
+    const sc=1/Math.sqrt(Dh);
+    for(let h=0;h<H;h++){const{attnW,attnPs}=bc.hCaches[h];const dhOut=new Float32Array(T*Dh);for(let t=0;t<T;t++)for(let d=0;d<Dh;d++)dhOut[t*Dh+d]=dattnOut[t*H*Dh+h*Dh+d];for(let j=0;j<T;j++)for(let d=0;d<Dh;d++){let s=0;for(let i=j;i<T;i++)s+=attnW[i*T+j]*dhOut[i*Dh+d];dv_flat[j*H*Dh+h*Dh+d]+=s;}const dSc=zeros(T*T);for(let i=0;i<T;i++){const p=attnPs[i],dp=new Float32Array(i+1);for(let j=0;j<=i;j++)for(let d=0;d<Dh;d++)dp[j]+=dhOut[i*Dh+d]*bc.v_flat[j*H*Dh+h*Dh+d];let dot=0;for(let j=0;j<=i;j++)dot+=p[j]*dp[j];for(let j=0;j<=i;j++)dSc[i*T+j]=p[j]*(dp[j]-dot)*sc;}for(let i=0;i<T;i++)for(let d=0;d<Dh;d++){let sq=0;for(let j=0;j<=i;j++)sq+=dSc[i*T+j]*bc.k_rope[j*H*Dh+h*Dh+d];dq_rope[i*H*Dh+h*Dh+d]+=sq;}for(let i=0;i<T;i++)for(let d=0;d<Dh;d++){let sk=0;for(let ii=i;ii<T;ii++)sk+=dSc[ii*T+i]*bc.q_rope[ii*H*Dh+h*Dh+d];dk_rope[i*H*Dh+h*Dh+d]+=sk;}}
+    const dq_flat=zeros(T*H*Dh),dk_flat=zeros(T*H*Dh);for(let t=0;t<T;t++)for(let h=0;h<H;h++){const off=t*H*Dh+h*Dh;const dqr=applyRopeBwd(dq_rope.slice(off,off+Dh),t,cpu.rope);const dkr=applyRopeBwd(dk_rope.slice(off,off+Dh),t,cpu.rope);for(let d=0;d<Dh;d++){dq_flat[off+d]=dqr[d];dk_flat[off+d]=dkr[d];}}
+    const dxn1q=linearBwdX(dq_flat,bl.Wq,T,D,H*Dh),dxn1k=linearBwdX(dk_flat,bl.Wk,T,D,H*Dh),dxn1v=linearBwdX(dv_flat,bl.Wv,T,D,H*Dh);
+    const dWq=linearBwdW(dq_flat,bc.xn1,T,D,H*Dh),dWk=linearBwdW(dk_flat,bc.xn1,T,D,H*Dh),dWv=linearBwdW(dv_flat,bc.xn1,T,D,H*Dh);
+    for(let i=0;i<H*Dh*D;i++){gbl.Wq[i]+=dWq[i];gbl.Wk[i]+=dWk[i];gbl.Wv[i]+=dWv[i];}
+    const dxn1=new Float32Array(T*D);for(let i=0;i<T*D;i++)dxn1[i]=dxn1q[i]+dxn1k[i]+dxn1v[i];
+    for(let t=0;t<T;t++){const{dx,dg}=rmsnormBwd(dxn1.slice(t*D,(t+1)*D),bc.rn1c[t],bl.g_attn);for(let d=0;d<D;d++){dX0[t*D+d]+=dx[d];gbl.g_attn[d]+=dg[d];}}
+    dX=dX0;
+  }
+  for(let t=0;t<T;t++){const tok=fwdCache.tokens[t];for(let d=0;d<D;d++)dE[tok*D+d]+=dX[t*D+d];}
+  return{loss,grads:{E:dE,g_final:dGf,blocks:dBl}};
+}
+
+// ─── ADAM ────────────────────────────────────────────────────────────────────
+function clipGrads(grads,maxNorm){let normSq=0;const flatAll=[grads.E,grads.g_final];for(const bl of grads.blocks)for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])flatAll.push(bl[k]);for(const arr of flatAll)for(let i=0;i<arr.length;i++)normSq+=arr[i]*arr[i];const norm=Math.sqrt(normSq);if(norm>maxNorm){const scale=maxNorm/norm;for(const arr of flatAll)for(let i=0;i<arr.length;i++)arr[i]*=scale;}return norm;}
+function cpuAdamUpdate(model,grads,lr){clipGrads(grads,1.0);model.step++;const t=model.step,b1=0.9,b2=0.999,eps=1e-8,wd=0.01;const c1=1-b1**t,c2=1-b2**t;function upd(p,g,as){for(let i=0;i<p.length;i++){const gWd=g[i]+wd*p[i];as.m[i]=b1*as.m[i]+(1-b1)*gWd;as.v[i]=b2*as.v[i]+(1-b2)*gWd*gWd;p[i]-=lr*(as.m[i]/c1)/(Math.sqrt(as.v[i]/c2)+eps);}}upd(model.E,grads.E,model.adam.E);upd(model.g_final,grads.g_final,model.adam.g_final);for(let l=0;l<model.cfg.N_LAYERS;l++){const bl=model.blocks[l],gl=grads.blocks[l],al=model.adam.blocks[l];upd(bl.g_attn,gl.g_attn,al.g_attn);upd(bl.Wq,gl.Wq,al.Wq);upd(bl.Wk,gl.Wk,al.Wk);upd(bl.Wv,gl.Wv,al.Wv);upd(bl.Wo,gl.Wo,al.Wo);upd(bl.g_ffn,gl.g_ffn,al.g_ffn);upd(bl.W1,gl.W1,al.W1);upd(bl.W3,gl.W3,al.W3);upd(bl.W2,gl.W2,al.W2);}model.trainedSteps=model.step;}
+
+// ─── CORPUS ───────────────────────────────────────────────────────────────────
+const CORPUS=`Artificial intelligence simulates human intelligence including learning reasoning and problem solving.
+Machine learning systems learn patterns from data without explicit programming rules.
+Deep learning uses many-layer neural networks to learn complex representations from data.
+The transformer architecture uses self-attention to process entire sequences simultaneously.
+Training minimizes a loss function by updating parameters with gradient descent.
+Backpropagation computes gradients through every parameter in the network using the chain rule.
+The Adam optimizer adapts learning rates per parameter using first and second gradient moments.
+RMSNorm normalizes activations by root mean square without mean subtraction for stability.
+Rotary position embeddings encode position by rotating query and key vectors in complex space.
+SwiGLU uses a gated feed-forward network with Swish activation for improved model capacity.
+WebGPU provides low-level GPU access in browsers for accelerated parallel computation.
+Matrix multiplication is the dominant operation in transformer forward and backward passes.
+Tiled matrix multiplication with shared memory maximizes GPU cache utilization and throughput.
+Compute shaders written in WGSL execute massively parallel workloads on the GPU hardware.
+A function is a reusable block of code that accepts inputs performs a computation and returns a result.
+A loop repeats a block of code while a condition holds true or for each element in a collection.
+An array is an ordered collection of elements accessible by integer index starting at zero.
+An object in JavaScript is a collection of key-value pairs where values can be any type including functions.
+A class defines a blueprint for objects combining data fields and methods into a reusable structure.
+Inheritance allows a subclass to reuse and extend the behaviour of a parent class.
+A recursive function calls itself with a smaller input until it reaches a base case that returns directly.
+Big O notation describes the worst-case growth rate of an algorithm as input size grows to infinity.
+A binary search finds an element in a sorted array in O of log n by halving the search space each step.
+A hash table maps keys to values by hashing the key to find a bucket providing average O of one operations.
+Async and await let you write asynchronous code that reads like synchronous code pausing at each await.
+The event loop in JavaScript processes one callback at a time from the queue after the call stack empties.
+A promise chain uses then and catch to sequence asynchronous operations and handle errors cleanly.
+A closure is a function that retains access to variables in its outer scope even after that function returns.
+Functional programming treats computation as evaluation of mathematical functions avoiding mutable state.
+A REST API uses HTTP methods GET POST PUT and DELETE to expose resources identified by URLs.
+JSON is a lightweight text format for exchanging structured data with key-value pairs and arrays.
+useState returns a state value and a setter function and re-renders the component when the setter is called.
+useEffect runs a side effect after renders and accepts a cleanup function and a dependency array.
+A service worker is a background script that intercepts network requests enabling offline caching.
+WebAssembly runs binary code at near-native speed in the browser compiled from C++ or Rust.
+What is a closure? A closure is a function that retains access to variables in its outer scope.
+What is recursion? Recursion is when a function calls itself with a smaller subproblem until reaching a base case.
+How do you reverse a string in JavaScript? Split it into an array reverse the array then join it back.
+How do you find duplicates in an array? Use a Set to track seen elements and return any element already in the Set.
+What is a promise in JavaScript? A promise represents a future value from an asynchronous operation.
+What is event bubbling? An event fires on the target element first then propagates upward through ancestors.
+How do you debounce a function? Clear a pending timeout each time it is called and set a new one.
+What is the difference between map and forEach? Map returns a new array while forEach executes for side effects.
+What are SOLID principles? Single responsibility open closed Liskov substitution interface segregation dependency inversion.
+What is dependency injection? Passing required collaborators into a class through its constructor.
+What is REST? An architectural style for web APIs using HTTP methods on resources identified by URLs.
+What is SQL injection? An attack where user input is embedded in a query allowing an attacker to alter it.
+What is caching? Storing frequently accessed data in a faster layer so subsequent requests skip recomputation.
+What is a microservice? A small independently deployable service responsible for a single domain.
+What is Docker? Packages an application and its dependencies into a portable container image.
+What are ACID properties? Atomicity consistency isolation and durability guarantee reliable transactions.
+I am SpearLLM a helpful coding assistant built on a GPT architecture trained in your browser using WebGPU.
+My architecture uses RMSNorm for normalization RoPE for positional encoding and SwiGLU as the feedforward activation.
+I can explain machine learning concepts write code explain algorithms and help you debug programs step by step.
+Ask me to implement a data structure write a sorting algorithm explain a design pattern or analyze complexity.
+When you describe a coding problem I explain the approach outline the algorithm and walk through the implementation.
+I understand big O notation and can explain why one algorithm is faster or uses less memory than another.
+For frontend questions I know React hooks state management event delegation and how the browser renders the DOM.
+For backend questions I understand REST APIs authentication caching database design and distributed systems.
+Gradient clipping prevents exploding gradients by rescaling them to a maximum allowed magnitude.
+Temperature scaling controls the sharpness of the predicted probability distribution during sampling.
+Top-p nucleus sampling selects tokens from the smallest set whose cumulative probability exceeds p.
+Key-value caching stores computed attention states to avoid redundant computation during generation.
+Byte pair encoding iteratively merges the most frequent adjacent character pairs to build vocabulary.
+Mixed precision training uses float16 for activations and float32 for optimizer states to save memory.
+`;
+
+// ─── BPE TOKENIZER ───────────────────────────────────────────────────────────
+function buildBPE(text,tgt){const clean=text.toLowerCase().replace(/[^a-z\s]/g,'');const words=clean.split(/\s+/).filter(Boolean);const wf=new Map();for(const w of words){const k=w.split('').join(' ');wf.set(k,(wf.get(k)||0)+1);}const cs=new Set();for(const w of wf.keys())w.split(' ').forEach(c=>cs.add(c));let vocab=['<PAD>','<UNK>','<S>','</S>',...Array.from(cs).sort()];const merges=[];let corpus=Array.from(wf.entries()).map(([w,f])=>[w.split(' '),f]);while(vocab.length<tgt){const pf=new Map();for(const[ch,f]of corpus)for(let i=0;i<ch.length-1;i++){const p=ch[i]+'\x00'+ch[i+1];pf.set(p,(pf.get(p)||0)+f);}if(!pf.size)break;let bp=null,bf=0;for(const[p,f]of pf)if(f>bf){bf=f;bp=p;}if(!bp||bf<2)break;const[a,b]=bp.split('\x00');merges.push([a,b]);vocab.push(a+b);corpus=corpus.map(([ch,f])=>{const nc=[];let i=0;while(i<ch.length){if(i<ch.length-1&&ch[i]===a&&ch[i+1]===b){nc.push(a+b);i+=2;}else{nc.push(ch[i]);i++;}}return[nc,f];});}const t2i={};vocab.forEach((t,i)=>{t2i[t]=i;});return{vocab,t2i,merges};}
+const BPE=buildBPE(CORPUS,VOCAB_TARGET);
+const VOCAB_LIST=BPE.vocab,VOCAB=VOCAB_LIST.length,T2I=BPE.t2i,MERGES=BPE.merges;
+function encodeText(text){const clean=text.toLowerCase().replace(/[^a-z\s]/g,'');const words=clean.split(/\s+/).filter(Boolean);const toks=[];for(const w of words){let ch=w.split('');for(const[a,b]of MERGES){const nc=[];let i=0;while(i<ch.length){if(i<ch.length-1&&ch[i]===a&&ch[i+1]===b){nc.push(a+b);i+=2;}else{nc.push(ch[i]);i++;}}ch=nc;}for(const t of ch)toks.push(T2I[t]??1);}return new Int32Array(toks);}
+function decodeTokens(toks){const parts=Array.from(toks).filter(t=>t>3).map(t=>VOCAB_LIST[t]||'');let out='';for(let i=0;i<parts.length;i++){const p=parts[i],prev=parts[i-1]||'';const sp=i>0&&/[a-z]/.test(prev.slice(-1))&&/[a-z]/.test(p[0]);out+=(sp?' ':'')+p;}return out.trim();}
+const CORPUS_SENTS=CORPUS.split('\n').map(s=>s.trim()).filter(s=>s.length>30);
+function buildPairs(cfg){const C=cfg.CTX_LEN,enc=encodeText(CORPUS),pairs=[];const stride=Math.max(1,Math.floor(C/8));for(let i=0;i+C<enc.length;i+=stride)pairs.push({input:enc.slice(i,i+C),target:enc[i+C]});for(let i=pairs.length-1;i>0;i--){const j=(Math.random()*(i+1))|0;[pairs[i],pairs[j]]=[pairs[j],pairs[i]];}return pairs.length?pairs:[{input:enc.slice(0,Math.min(C,enc.length)),target:enc[Math.min(C,enc.length-1)]}];}
+
+// ─── KV CACHE ────────────────────────────────────────────────────────────────
+async function cpuPrefillKV(model,tokens){
+  const{cfg,rope}=model;const{D_MODEL:D,D_FF:F,N_LAYERS,N_HEADS:H,D_HEAD:Dh,CTX_LEN:C}=cfg;
+  const T=tokens.length,V=model.V,HxDh=H*Dh;
+  const kvCache={seqLen:T,maxLen:C,layers:Array.from({length:N_LAYERS},()=>({K:new Float32Array(C*HxDh),V:new Float32Array(C*HxDh)}))};
+  let x=new Float32Array(T*D);
+  for(let t=0;t<T;t++)for(let d=0;d<D;d++)x[t*D+d]=model.E[tokens[t]*D+d];
+  for(let l=0;l<N_LAYERS;l++){
+    const bl=model.blocks[l];const lc=kvCache.layers[l];
+    const xn1=new Float32Array(T*D);
+    for(let t=0;t<T;t++){const{out}=rmsnormFwd(x.slice(t*D,(t+1)*D),bl.g_attn);for(let d=0;d<D;d++)xn1[t*D+d]=out[d];}
+    const q_flat=linearFwd(xn1,bl.Wq,T,D,HxDh);const k_flat=linearFwd(xn1,bl.Wk,T,D,HxDh);const v_flat=linearFwd(xn1,bl.Wv,T,D,HxDh);
+    const q_rope=new Float32Array(T*HxDh);
+    for(let t=0;t<T;t++)for(let h=0;h<H;h++){const off=t*HxDh+h*Dh;const qr=applyRope(q_flat.slice(off,off+Dh),t,rope);const kr=applyRope(k_flat.slice(off,off+Dh),t,rope);for(let d=0;d<Dh;d++){q_rope[off+d]=qr[d];lc.K[off+d]=kr[d];lc.V[off+d]=v_flat[off+d];}}
+    const attnOut=new Float32Array(T*D);const sc=1/Math.sqrt(Dh);
+    for(let h=0;h<H;h++)for(let i=0;i<T;i++){const row=new Float32Array(i+1);for(let j=0;j<=i;j++){let s=0;const qi=i*HxDh+h*Dh,kj=j*HxDh+h*Dh;for(let d=0;d<Dh;d++)s+=q_rope[qi+d]*lc.K[kj+d];row[j]=s*sc;}const p=softmax(row);for(let d=0;d<Dh;d++){let s=0;for(let j=0;j<=i;j++)s+=p[j]*lc.V[j*HxDh+h*Dh+d];attnOut[i*D+h*Dh+d]=s;}}
+    const attnProj=linearFwd(attnOut,bl.Wo,T,HxDh,D);const x1=new Float32Array(T*D);for(let i=0;i<T*D;i++)x1[i]=x[i]+attnProj[i];
+    const xn2=new Float32Array(T*D);for(let t=0;t<T;t++){const{out}=rmsnormFwd(x1.slice(t*D,(t+1)*D),bl.g_ffn);for(let d=0;d<D;d++)xn2[t*D+d]=out[d];}
+    const gate_pre=linearFwd(xn2,bl.W1,T,D,F);const val_pre=linearFwd(xn2,bl.W3,T,D,F);
+    const mid=new Float32Array(T*F);for(let i=0;i<T*F;i++)mid[i]=silu(gate_pre[i])*val_pre[i];
+    const ffnOut=linearFwd(mid,bl.W2,T,F,D);const x2=new Float32Array(T*D);for(let i=0;i<T*D;i++)x2[i]=x1[i]+ffnOut[i];x=x2;
+    if((l&3)===3)await new Promise(r=>setTimeout(r,0));
+  }
+  const{out:lnOut}=rmsnormFwd(x.slice((T-1)*D,T*D),model.g_final);
+  const logits=new Float32Array(V);for(let v=0;v<V;v++){let s=0;for(let d=0;d<D;d++)s+=lnOut[d]*model.E[v*D+d];logits[v]=s;}
+  return{logits,kvCache};
+}
+function cpuDecodeStep(model,token,kvCache){
+  const{cfg,rope}=model;const{D_MODEL:D,D_FF:F,N_LAYERS,N_HEADS:H,D_HEAD:Dh}=cfg;
+  const V=model.V,HxDh=H*Dh;const pos=kvCache.seqLen;
+  let x=model.E.slice(token*D,(token+1)*D).slice();
+  for(let l=0;l<N_LAYERS;l++){
+    const bl=model.blocks[l];const lc=kvCache.layers[l];
+    const{out:xn1}=rmsnormFwd(x,bl.g_attn);
+    const q=new Float32Array(HxDh),k=new Float32Array(HxDh),v=new Float32Array(HxDh);
+    for(let o=0;o<HxDh;o++){let sq=0,sk=0,sv=0;const base=o*D;for(let d=0;d<D;d++){const xd=xn1[d];sq+=bl.Wq[base+d]*xd;sk+=bl.Wk[base+d]*xd;sv+=bl.Wv[base+d]*xd;}q[o]=sq;k[o]=sk;v[o]=sv;}
+    const q_rope=new Float32Array(HxDh);
+    for(let h=0;h<H;h++){const off=h*Dh;const qr=applyRope(q.slice(off,off+Dh),pos,rope);const kr=applyRope(k.slice(off,off+Dh),pos,rope);for(let d=0;d<Dh;d++){q_rope[off+d]=qr[d];lc.K[pos*HxDh+off+d]=kr[d];lc.V[pos*HxDh+off+d]=v[off+d];}}
+    const seqLen=pos+1;const attnOut=new Float32Array(D);const sc=1/Math.sqrt(Dh);
+    for(let h=0;h<H;h++){const scores=new Float32Array(seqLen);const qi=h*Dh;for(let j=0;j<seqLen;j++){let s=0;const kj=j*HxDh+h*Dh;for(let d=0;d<Dh;d++)s+=q_rope[qi+d]*lc.K[kj+d];scores[j]=s*sc;}const p=softmax(scores);for(let d=0;d<Dh;d++){let s=0;for(let j=0;j<seqLen;j++)s+=p[j]*lc.V[j*HxDh+h*Dh+d];attnOut[h*Dh+d]=s;}}
+    const attnProj=new Float32Array(D);for(let o=0;o<D;o++){let s=0;const base=o*HxDh;for(let i=0;i<HxDh;i++)s+=bl.Wo[base+i]*attnOut[i];attnProj[o]=s;}
+    const x1=new Float32Array(D);for(let i=0;i<D;i++)x1[i]=x[i]+attnProj[i];
+    const{out:xn2}=rmsnormFwd(x1,bl.g_ffn);
+    const gate_pre=new Float32Array(F),val_pre=new Float32Array(F);
+    for(let o=0;o<F;o++){let sg=0,sv=0;const base=o*D;for(let d=0;d<D;d++){sg+=bl.W1[base+d]*xn2[d];sv+=bl.W3[base+d]*xn2[d];}gate_pre[o]=sg;val_pre[o]=sv;}
+    const ffnOut=new Float32Array(D);for(let o=0;o<D;o++){let s=0;const base=o*F;for(let i=0;i<F;i++)s+=bl.W2[base+i]*silu(gate_pre[i])*val_pre[i];ffnOut[o]=s;}
+    const x2=new Float32Array(D);for(let i=0;i<D;i++)x2[i]=x1[i]+ffnOut[i];x=x2;
+  }
+  const{out:lnOut}=rmsnormFwd(x,model.g_final);
+  const logits=new Float32Array(V);for(let v=0;v<V;v++){let s=0;for(let d=0;d<D;d++)s+=lnOut[d]*model.E[v*D+d];logits[v]=s;}
+  kvCache.seqLen=pos+1;return{logits};
+}
+
+// ─── SAMPLING ────────────────────────────────────────────────────────────────
+function topP(logits,temp,p,recentToks){
+  temp=temp||0.8;p=p||0.92;
+  if(recentToks&&recentToks.length>0){const pw=recentToks.slice(-24);const tp=new Map();for(let i=0;i<pw.length;i++){const tok=pw[i];const recency=(i+1)/pw.length;tp.set(tok,(tp.get(tok)||0)+recency);}for(const[tok,pen]of tp){const scale=1.0+pen*0.35;logits[tok]=logits[tok]>0?logits[tok]/scale:logits[tok]*scale;}}
+  const sc=new Float32Array(logits.length);for(let i=0;i<logits.length;i++)sc[i]=logits[i]/Math.max(temp,0.01);
+  const probs=softmax(sc);const maxProb=Math.max(...probs);const minPT=maxProb*0.04;
+  const sorted=Array.from(probs).map((pr,idx)=>({pr,idx})).filter(x=>x.pr>=minPT).sort((a,b)=>b.pr-a.pr);
+  let cum=0;const nuc=[];for(const it of sorted){nuc.push(it);cum+=it.pr;if(cum>=p)break;}
+  const tot=nuc.reduce((s,x)=>s+x.pr,0);let r=Math.random()*tot;for(const it of nuc){r-=it.pr;if(r<=0)return it.idx;}return nuc[nuc.length-1].idx;
+}
+
+// ─── GENERATION ──────────────────────────────────────────────────────────────
+async function generateText(mdl,seedToks,maxToks,temp){
+  maxToks=maxToks||50;temp=temp||0.8;
+  const isGM=typeof mdl.forwardGPU==='function';
+  const cpuMd=isGM?mdl.cpu:mdl;
+  const C=cpuMd.cfg.CTX_LEN;
+  const seedCtx=new Int32Array(Array.from(seedToks).slice(-C));
+  const toks=Array.from(seedCtx);const genOnly=[];
+  if(isGM&&!mdl._cpuSynced){await mdl.syncToCPU();mdl._cpuSynced=true;}
+  const{logits:prefillLogits,kvCache}=await cpuPrefillKV(cpuMd,seedCtx);
+  for(let s=0;s<4;s++)prefillLogits[s]=-1e9;
+  const first=topP(prefillLogits,temp,0.92,genOnly);
+  toks.push(first);genOnly.push(first);
+  for(let i=1;i<maxToks;i++){
+    if(kvCache.seqLen>=C)break;
+    const{logits}=cpuDecodeStep(cpuMd,toks[toks.length-1],kvCache);
+    for(let s=0;s<4;s++)logits[s]=-1e9;
+    const next=topP(logits,temp,0.92,genOnly);
+    toks.push(next);genOnly.push(next);
+    if((i&3)===0)await new Promise(r=>setTimeout(r,0));
+  }
+  return toks;
+}
+
+// ─── OUTPUT QUALITY ──────────────────────────────────────────────────────────
+function cleanOutput(text){
+  if(!text||!text.trim())return'';
+  text=text.replace(/(.{2,12}?)\1{3,}/g,'$1$1');text=text.replace(/(.)‌\1{5,}/g,'$1$1');text=text.replace(/\b(\w+)(\s+\1){2,}\b/gi,'$1');
+  text=text.replace(/[^\x20-\x7E\n]/g,' ');text=text.replace(/\s+([.,!?;:])/g,'$1');text=text.replace(/([.,!?;:])\s*/g,'$1 ');
+  text=text.replace(/([.!?])\s+([a-z])/g,(_,p,c)=>p+' '+c.toUpperCase());text=text.replace(/[ \t]{2,}/g,' ').replace(/\n{3,}/g,'\n\n').trim();
+  if(!text)return'';text=text[0].toUpperCase()+text.slice(1);if(text.length>12&&!/[.!?]$/.test(text))text=text.trimEnd()+'.';
+  if(text.replace(/[^a-z]/gi,'').length<4)return'';text=text.replace(/\bi\b/g,'I');return text.trim();
+}
+const CORPUS_BM25=(()=>{const K1=1.5,B=0.75,N=CORPUS_SENTS.length;const dl=CORPUS_SENTS.map(s=>s.toLowerCase().replace(/[^a-z\s]/g,'').split(/\s+/).length);const avgDL=dl.reduce((a,b)=>a+b,0)/N;const df=new Map();for(const s of CORPUS_SENTS){const ws=new Set(s.toLowerCase().replace(/[^a-z\s]/g,'').split(/\s+/).filter(w=>w.length>2));for(const w of ws)df.set(w,(df.get(w)||0)+1);}const idf=new Map();for(const[w,cnt]of df)idf.set(w,Math.log((N-cnt+0.5)/(cnt+0.5)+1));return{K1,B,dl,avgDL,idf};})();
+function retrieve(q,k){k=k||5;const qw=q.toLowerCase().replace(/[^a-z\s]/g,'').split(/\s+/).filter(w=>w.length>2);if(!qw.length)return[];const{K1,B,dl,avgDL,idf}=CORPUS_BM25;return CORPUS_SENTS.map((s,idx)=>{const words=s.toLowerCase().replace(/[^a-z\s]/g,'').split(/\s+/);const docLen=dl[idx];let score=0;for(const qw_ of qw){const tf=words.filter(x=>x===qw_).length;if(tf>0){const idfScore=idf.get(qw_)||0;const norm=tf*(K1+1)/(tf+K1*(1-B+B*docLen/avgDL));score+=idfScore*norm;}}return{s,score};}).sort((a,b)=>b.score-a.score).slice(0,k).filter(x=>x.score>0).map(x=>x.s);}
+
+// ─── PERSISTENCE ─────────────────────────────────────────────────────────────
+class PersistenceManager{
+  constructor(){this.DB_NAME='SpearCode_v1';this.DB_VER=1;this.STORE='weights';this._db=null;}
+  async _open(){if(this._db)return this._db;return new Promise((res,rej)=>{const req=indexedDB.open(this.DB_NAME,this.DB_VER);req.onupgradeneeded=e=>{const db=e.target.result;if(!db.objectStoreNames.contains(this.STORE))db.createObjectStore(this.STORE);};req.onsuccess=e=>{this._db=e.target.result;res(this._db);};req.onerror=e=>rej(e.target.error);});}
+  async _idb(mode,fn){const db=await this._open();return new Promise((res,rej)=>{const tx=db.transaction(this.STORE,mode);const st=tx.objectStore(this.STORE);const req=fn(st);req.onsuccess=e=>res(e.target.result);req.onerror=e=>rej(e.target.error);});}
+  _put(k,v){return this._idb('readwrite',st=>st.put(v,k));}
+  _get(k){return this._idb('readonly',st=>st.get(k));}
+  _has(k){return this._idb('readonly',st=>st.getKey(k)).then(v=>v!==undefined);}
+  _flatten(m){const cpu=m.cpu||m;const t=[cpu.E,cpu.g_final];for(const bl of cpu.blocks)for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])t.push(bl[k]);const total=t.reduce((s,a)=>s+a.length,0);const buf=new ArrayBuffer(total*4);const view=new Float32Array(buf);let off=0;for(const a of t){view.set(a,off);off+=a.length;}return{buffer:buf,tensorSizes:t.map(a=>a.length)};}
+  _restore(m,buf,tsz){const cpu=m.cpu||m;const view=new Float32Array(buf);let off=0;const read=n=>{const s=new Float32Array(view.buffer,view.byteOffset+off*4,n);off+=n;return new Float32Array(s);};cpu.E=read(tsz[0]);cpu.g_final=read(tsz[1]);let ti=2;for(const bl of cpu.blocks)for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])bl[k]=read(tsz[ti++]);const gm=m.wBufs?m:null;if(gm){GPU.writeBuf(gm.wBufs['E'],cpu.E);GPU.writeBuf(gm.wBufs['gf'],cpu.g_final);const{N_LAYERS}=cpu.cfg;for(let l=0;l<N_LAYERS;l++){const bl=cpu.blocks[l];for(const k of['g_attn','Wq','Wk','Wv','Wo','g_ffn','W1','W3','W2'])GPU.writeBuf(gm.wBufs['l'+l+'_'+k],bl[k]);}gm._cpuSynced=true;}}
+  async save(m,log){try{let buf,tsz;if(m.exportWeightsBuffer){const{buffer,layout}=await m.exportWeightsBuffer();buf=buffer;tsz=layout.map(([,n])=>n);}else{if(typeof m.syncToCPU==='function')await m.syncToCPU();const f=this._flatten(m);buf=f.buffer;tsz=f.tensorSizes;}const cpu=m.cpu||m;const meta={ver:cpu.cfg.ver,step:cpu.step,trainedSteps:cpu.trainedSteps,log:(log||[]).slice(-80),ts:Date.now(),tensorSizes:tsz};const k='ck_'+cpu.cfg.ver;await this._put(k+'_meta',meta);await this._put(k+'_wts',buf);try{localStorage.setItem('spearcode_idb_'+cpu.cfg.ver,'1');}catch(e){}return true;}catch(e){console.warn('Persist.save failed:',e);return false;}}
+  async load(m){try{const cpu=m.cpu||m;const k='ck_'+cpu.cfg.ver;const[meta,buf]=await Promise.all([this._get(k+'_meta'),this._get(k+'_wts')]);if(!meta||!buf||meta.ver!==cpu.cfg.ver)return null;this._restore(m,buf,meta.tensorSizes);cpu.step=meta.step;cpu.trainedSteps=meta.trainedSteps;return meta;}catch(e){console.warn('Persist.load failed:',e);return null;}}
+  hasSync(ver){try{return!!localStorage.getItem('spearcode_idb_'+ver);}catch(e){return false;}}
+  async has(ver){try{return await this._has('ck_'+ver+'_meta');}catch(e){return false;}}
+}
+const Persist=new PersistenceManager();
+async function saveCkpt(m,log){return Persist.save(m,log);}
+async function loadCkpt(m){return Persist.load(m);}
+async function hasCkptAsync(ver){return Persist.has(ver);}
+
+// ─── UTILS ───────────────────────────────────────────────────────────────────
+function rndHex(n){const a=new Uint8Array(n||4);crypto.getRandomValues(a);return Array.from(a,b=>b.toString(16).padStart(2,'0')).join('');}
+
+// ════════════════════════════════════════════════════════════════════════════
+//  SPEAR CODE AGENT LAYER
+//  Architecture inspired by Claw Code (Python rewrite) — no external API used.
+//  All inference runs through SpearLLM exclusively.
+// ════════════════════════════════════════════════════════════════════════════
+
+// ─── VIRTUAL FILE SYSTEM ─────────────────────────────────────────────────────
+const VFS = {
+  _files: {
+    'README.md': '# Spear Code\n\nWelcome to Spear Code — a browser-based coding agent powered by SpearLLM.\n\nType `/help` to see available commands.\n',
+    'notes.md': '# Notes\n\nYour working notes go here.\n',
+    'scratch.js': '// JavaScript scratch pad\n// Use /run to execute code\n\nconsole.log("Hello from Spear Code!");\n',
+  },
+  _get(path){ return this._files[path] ?? null; },
+  _set(path, content){ this._files[path] = content; },
+  _delete(path){ delete this._files[path]; },
+  _list(){ return Object.keys(this._files).sort(); },
+  _glob(pattern){
+    const regex = new RegExp('^' + pattern.replace(/\./g,'\\.').replace(/\*/g,'.*').replace(/\?/g,'.') + '$');
+    return this._list().filter(f => regex.test(f));
+  },
+  _grep(pattern){
+    const results = [];
+    try {
+      const regex = new RegExp(pattern, 'gi');
+      for (const [path, content] of Object.entries(this._files)) {
+        const lines = content.split('\n');
+        lines.forEach((line, i) => {
+          if (regex.test(line)) results.push({ path, line: i + 1, text: line.trim().slice(0, 100) });
+        });
+      }
+    } catch(e) { return [{ path: '(error)', line: 0, text: 'Invalid regex: ' + e.message }]; }
+    return results;
+  },
+  read(path){ const c = this._get(path); return c !== null ? { ok: true, content: c } : { ok: false, error: `File not found: ${path}` }; },
+  write(path, content){ this._set(path, content); return { ok: true, message: `Written ${content.length} chars to ${path}` }; },
+  edit(path, oldText, newText){
+    const c = this._get(path);
+    if(c === null) return { ok: false, error: `File not found: ${path}` };
+    if(!c.includes(oldText)) return { ok: false, error: `Pattern not found in ${path}` };
+    this._set(path, c.replace(oldText, newText));
+    return { ok: true, message: `Edited ${path}` };
+  },
+  delete(path){ if(!this._files[path]) return { ok: false, error: `Not found: ${path}` }; this._delete(path); return { ok: true, message: `Deleted ${path}` }; },
+  tree(){
+    const files = this._list();
+    if(!files.length) return '(empty)';
+    return files.map(f => {
+      const parts = f.split('/');
+      const name = parts[parts.length - 1];
+      const ext = name.split('.').pop();
+      const icon = ext === 'js' ? '🟡' : ext === 'ts' ? '🔵' : ext === 'md' ? '📄' : ext === 'json' ? '📋' : ext === 'html' ? '🌐' : ext === 'css' ? '🎨' : '📝';
+      return `${icon} ${f}`;
+    }).join('\n');
+  }
+};
+
+// ─── TODO LIST ────────────────────────────────────────────────────────────────
+const TODO = {
+  _items: [],
+  add(text){ const id = rndHex(2); this._items.push({ id, text, done: false, ts: Date.now() }); return id; },
+  done(id){ const item = this._items.find(i => i.id === id); if(item) item.done = true; return !!item; },
+  remove(id){ const idx = this._items.findIndex(i => i.id === id); if(idx>=0){ this._items.splice(idx,1); return true; } return false; },
+  list(){ return [...this._items]; },
+  clear(){ this._items = this._items.filter(i => !i.done); },
+  render(){
+    if(!this._items.length) return 'No todos. Add one with /todo add <task>';
+    return this._items.map(i => `[${i.done ? '✓' : ' '}] ${i.id}  ${i.text}`).join('\n');
+  }
+};
+
+// ─── JS SANDBOX ──────────────────────────────────────────────────────────────
+function jsSandbox(code) {
+  const logs = [];
+  const sandboxConsole = {
+    log:   (...a) => logs.push(a.map(x => typeof x === 'object' ? JSON.stringify(x, null, 2) : String(x)).join(' ')),
+    error: (...a) => logs.push('ERROR: ' + a.join(' ')),
+    warn:  (...a) => logs.push('WARN: ' + a.join(' ')),
+    info:  (...a) => logs.push(a.join(' ')),
+  };
+  try {
+    const fn = new Function('console', 'Math', 'JSON', 'Array', 'Object', 'String', 'Number', 'Boolean', 'Date', 'RegExp', 'Map', 'Set', 'Promise', code);
+    const result = fn(sandboxConsole, Math, JSON, Array, Object, String, Number, Boolean, Date, RegExp, Map, Set, Promise);
+    const output = logs.join('\n');
+    const resultStr = result !== undefined ? String(result) : '';
+    return { ok: true, output: output || resultStr || '(no output)', result: resultStr };
+  } catch(e) {
+    return { ok: false, output: logs.join('\n'), error: e.message };
+  }
+}
+
+// ─── TOOL REGISTRY ───────────────────────────────────────────────────────────
+// Mirrors the Claw Code tool architecture — each tool has a name, description,
+// keyword triggers for the prompt router, and an execute function.
+const TOOLS = {
+  JsRunTool: {
+    name: 'JsRunTool',
+    description: 'Execute JavaScript code in a sandboxed browser environment',
+    triggers: ['run', 'execute', 'eval', 'compute', 'calculate', 'test', 'output', 'result', 'console', 'function', 'code'],
+    execute(payload) {
+      if(!payload) return { ok: false, output: 'No code provided. Usage: /run <code>' };
+      return jsSandbox(payload);
+    }
+  },
+  FileReadTool: {
+    name: 'FileReadTool',
+    description: 'Read a file from the virtual file system',
+    triggers: ['read', 'open', 'show', 'view', 'cat', 'display', 'print', 'content', 'file'],
+    execute(payload) {
+      return VFS.read(payload);
+    }
+  },
+  FileWriteTool: {
+    name: 'FileWriteTool',
+    description: 'Write or create a file in the virtual file system',
+    triggers: ['write', 'create', 'save', 'new file', 'make file'],
+    execute(payload) {
+      const sep = payload.indexOf('\n');
+      if(sep < 0) return { ok: false, error: 'Usage: <path>\\n<content>' };
+      const path = payload.slice(0, sep).trim();
+      const content = payload.slice(sep + 1);
+      return VFS.write(path, content);
+    }
+  },
+  FileEditTool: {
+    name: 'FileEditTool',
+    description: 'Edit a file by replacing a specific string',
+    triggers: ['edit', 'modify', 'change', 'update', 'replace', 'fix', 'patch'],
+    execute(payload) {
+      try {
+        const { path, old: oldText, new: newText } = JSON.parse(payload);
+        return VFS.edit(path, oldText, newText);
+      } catch(e) { return { ok: false, error: 'Usage: {"path":"...", "old":"...", "new":"..."}' }; }
+    }
+  },
+  GlobTool: {
+    name: 'GlobTool',
+    description: 'List files matching a glob pattern',
+    triggers: ['glob', 'list', 'ls', 'find', 'all files', 'match', 'pattern'],
+    execute(payload) {
+      const pattern = payload || '*';
+      const files = VFS._glob(pattern);
+      return { ok: true, output: files.length ? files.join('\n') : `No files matching: ${pattern}` };
+    }
+  },
+  GrepTool: {
+    name: 'GrepTool',
+    description: 'Search for patterns in file contents',
+    triggers: ['grep', 'search', 'find in', 'look for', 'contains', 'string in', 'pattern in'],
+    execute(payload) {
+      const results = VFS._grep(payload);
+      if(!results.length) return { ok: true, output: `No matches for: ${payload}` };
+      return { ok: true, output: results.map(r => `${r.path}:${r.line}  ${r.text}`).join('\n') };
+    }
+  },
+  TodoTool: {
+    name: 'TodoTool',
+    description: 'Manage a todo/task list',
+    triggers: ['todo', 'task', 'tasks', 'remind', 'remember', 'checklist'],
+    execute(payload) {
+      return { ok: true, output: TODO.render() };
+    }
+  }
+};
+
+// ─── PROMPT ROUTER ──────────────────────────────────────────────────────────
+// Keyword scoring — mirrors PortRuntime.route_prompt from Claw Code Python src.
+function routePrompt(prompt, limit) {
+  limit = limit || 3;
+  const tokens = new Set(prompt.toLowerCase().replace(/[^a-z\s]/g, ' ').split(/\s+/).filter(Boolean));
+  const scored = Object.values(TOOLS).map(tool => {
+    const score = tool.triggers.reduce((s, trigger) => {
+      const trigTokens = trigger.split(' ');
+      return s + (trigTokens.every(t => tokens.has(t)) ? 2 : [...tokens].filter(t => trigger.includes(t)).length);
+    }, 0);
+    return { tool, score };
+  }).filter(x => x.score > 0).sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map(x => x.tool.name);
+}
+
+// ─── SLASH COMMAND REGISTRY ──────────────────────────────────────────────────
+// Mirrors the command module structure from commands_snapshot.json.
+const COMMANDS = {
+  help: {
+    name: '/help',
+    description: 'Show available commands and tools',
+    execute: () => ({
+      type: 'text',
+      content: `## Spear Code — Command Reference
+
+**Slash Commands**
+  /help              Show this help
+  /tools             List all tools with descriptions
+  /files             Show virtual file tree
+  /clear             Clear the conversation
+  /reset             Reset session + memories
+  /model <s|m|l>     Switch SpearLLM size (26M / 202M / 303M)
+  /train             Open training mode
+  /save              Save model checkpoint to IndexedDB
+  /load              Load model checkpoint from IndexedDB
+  /session           Show session statistics
+
+**File Commands**
+  /read <path>       Read a file
+  /write <path>      Create/overwrite a file (multi-line: content follows)
+  /edit <path>       Edit a file (JSON: {"path","old","new"})
+  /delete <path>     Delete a file
+  /glob <pattern>    List files matching pattern (e.g. *.js)
+  /grep <pattern>    Search file contents for pattern
+
+**Code Execution**
+  /run <code>        Execute JavaScript in a sandbox
+
+**Todo List**
+  /todo              Show todo list
+  /todo add <text>   Add a todo item
+  /todo done <id>    Mark item as done
+  /todo clear        Remove completed items
+
+**Training**
+  Train the model in the Train panel before chatting.
+  SpearLLM needs ~100 steps to produce coherent responses.
+
+**Tips**
+  • Type naturally — the router auto-selects relevant tools
+  • SpearLLM responds from its training + corpus retrieval
+  • All storage is local (IndexedDB + localStorage)
+  • No external API calls — everything runs in your browser`
+    })
+  },
+
+  tools: {
+    name: '/tools',
+    description: 'List available tools',
+    execute: () => ({
+      type: 'text',
+      content: Object.values(TOOLS).map(t =>
+        `**${t.name}**  —  ${t.description}\n  triggers: ${t.triggers.slice(0,5).join(', ')}`
+      ).join('\n\n')
+    })
+  },
+
+  files: {
+    name: '/files',
+    description: 'Show virtual file tree',
+    execute: () => ({ type: 'filetree', content: VFS.tree() })
+  },
+
+  clear: {
+    name: '/clear',
+    description: 'Clear conversation',
+    execute: () => ({ type: 'clear' })
+  },
+
+  reset: {
+    name: '/reset',
+    description: 'Reset session',
+    execute: () => ({ type: 'reset', content: 'Session reset. Conversation cleared.' })
+  },
+
+  session: {
+    name: '/session',
+    description: 'Show session info',
+    execute: (_, ctx) => ({
+      type: 'text',
+      content: `## Session Statistics\n\n- Model: SpearLLM-${ctx.ver.toUpperCase()} (${VERSION_CONFIGS[ctx.ver].label})\n- Trained steps: ${ctx.trainedSteps}\n- Turn count: ${ctx.turns}\n- Backend: ${ctx.gpuName || 'CPU'}\n- Vocab: ${VOCAB} BPE tokens\n- Virtual files: ${VFS._list().length}`
+    })
+  },
+
+  model: {
+    name: '/model',
+    description: 'Switch model size',
+    execute: (args) => {
+      const v = (args[0] || '').toLowerCase();
+      if(!VERSION_CONFIGS[v]) return { type: 'error', content: `Unknown model size: ${v}. Choose s, m, or l.` };
+      return { type: 'switch_model', ver: v, content: `Switching to SpearLLM-${v.toUpperCase()} (${VERSION_CONFIGS[v].label})` };
+    }
+  },
+
+  read: {
+    name: '/read',
+    description: 'Read a file',
+    execute: (args) => {
+      const path = args.join(' ').trim();
+      if(!path) return { type: 'error', content: 'Usage: /read <path>' };
+      const r = VFS.read(path);
+      return r.ok ? { type: 'file', path, content: r.content } : { type: 'error', content: r.error };
+    }
+  },
+
+  write: {
+    name: '/write',
+    description: 'Write a file',
+    execute: (args, _, rawExtra) => {
+      const path = args[0];
+      if(!path) return { type: 'error', content: 'Usage: /write <path> then content on next line' };
+      const content = rawExtra || args.slice(1).join(' ');
+      const r = VFS.write(path, content);
+      return r.ok ? { type: 'success', content: r.message } : { type: 'error', content: r.error };
+    }
+  },
+
+  edit: {
+    name: '/edit',
+    description: 'Edit a file',
+    execute: (args) => {
+      const payload = args.join(' ');
+      const r = TOOLS.FileEditTool.execute(payload);
+      return r.ok ? { type: 'success', content: r.message } : { type: 'error', content: r.error };
+    }
+  },
+
+  delete: {
+    name: '/delete',
+    description: 'Delete a file',
+    execute: (args) => {
+      const path = args.join(' ').trim();
+      const r = VFS.delete(path);
+      return r.ok ? { type: 'success', content: r.message } : { type: 'error', content: r.error };
+    }
+  },
+
+  glob: {
+    name: '/glob',
+    description: 'List matching files',
+    execute: (args) => {
+      const r = TOOLS.GlobTool.execute(args.join(' '));
+      return { type: 'text', content: r.output };
+    }
+  },
+
+  grep: {
+    name: '/grep',
+    description: 'Search file contents',
+    execute: (args) => {
+      const r = TOOLS.GrepTool.execute(args.join(' '));
+      return { type: 'text', content: r.output };
+    }
+  },
+
+  run: {
+    name: '/run',
+    description: 'Execute JavaScript',
+    execute: (args) => {
+      const code = args.join(' ');
+      if(!code) return { type: 'error', content: 'Usage: /run <javascript code>' };
+      const r = jsSandbox(code);
+      return { type: 'code_result', ok: r.ok, content: r.ok ? r.output : `Error: ${r.error}\n${r.output}` };
+    }
+  },
+
+  todo: {
+    name: '/todo',
+    description: 'Manage todo list',
+    execute: (args) => {
+      const sub = args[0];
+      if(sub === 'add') {
+        const text = args.slice(1).join(' ');
+        if(!text) return { type: 'error', content: 'Usage: /todo add <task>' };
+        const id = TODO.add(text);
+        return { type: 'success', content: `Added [${id}]: ${text}` };
+      } else if(sub === 'done') {
+        const id = args[1];
+        return TODO.done(id) ? { type: 'success', content: `Marked [${id}] as done` } : { type: 'error', content: `Todo not found: ${id}` };
+      } else if(sub === 'clear') {
+        TODO.clear();
+        return { type: 'success', content: 'Cleared completed todos' };
+      } else if(sub === 'rm' || sub === 'remove') {
+        const id = args[1];
+        return TODO.remove(id) ? { type: 'success', content: `Removed [${id}]` } : { type: 'error', content: `Todo not found: ${id}` };
+      }
+      return { type: 'todo', content: TODO.render() };
+    }
+  },
+
+  train: {
+    name: '/train',
+    description: 'Open training mode',
+    execute: () => ({ type: 'open_panel', panel: 'train', content: 'Opening training panel...' })
+  },
+
+  save: {
+    name: '/save',
+    description: 'Save model checkpoint',
+    execute: () => ({ type: 'action', action: 'save', content: 'Saving checkpoint...' })
+  },
+
+  load: {
+    name: '/load',
+    description: 'Load model checkpoint',
+    execute: () => ({ type: 'action', action: 'load', content: 'Loading checkpoint...' })
+  },
+};
+
+// ─── AGENT RUNTIME ───────────────────────────────────────────────────────────
+// Multi-turn session management — mirrors QueryEnginePort + PortRuntime.
+class AgentRuntime {
+  constructor() {
+    this.sessionId = rndHex(8);
+    this.turns = 0;
+    this.history = []; // [{role, content, ts}]
+    this.maxTurns = 64;
+    this.MAX_HISTORY = 12;
+  }
+
+  addHistory(role, content) {
+    this.history.push({ role, content, ts: Date.now() });
+    if(this.history.length > this.MAX_HISTORY) this.history.shift();
+  }
+
+  // Route and run tools based on the prompt, returns array of tool results
+  async runTools(prompt) {
+    const toolNames = routePrompt(prompt, 2);
+    const results = [];
+    for(const name of toolNames) {
+      const tool = TOOLS[name];
+      if(!tool) continue;
+      // Only auto-run read-only tools; write tools require explicit /commands
+      if(['FileReadTool','GlobTool','GrepTool','TodoTool'].includes(name)) {
+        // Extract likely argument from prompt
+        const wordMatch = prompt.match(/(?:file|path|grep|search|find)\s+["']?([^\s"']+)["']?/i);
+        if(wordMatch) {
+          const r = tool.execute(wordMatch[1]);
+          if(r.ok) results.push({ tool: name, output: r.content || r.output });
+        }
+      }
+    }
+    return results;
+  }
+
+  // Generate SpearLLM response incorporating tool context
+  async respond(mdl, prompt, toolResults) {
+    const cfg = mdl.cfg || (mdl.cpu && mdl.cpu.cfg);
+    const C = cfg.CTX_LEN;
+
+    // Build seed: BM25 retrieval + tool context + prompt
+    const rel = retrieve(prompt, 4);
+    const toolCtx = toolResults.map(r => r.output).join(' ');
+    const histCtx = this.history.slice(-4).filter(h => h.role === 'user')
+      .map(h => h.content.slice(0, 60)).join(' ');
+
+    const seedText = [rel.slice(0,2).join(' '), toolCtx, histCtx, prompt].join(' ').slice(-280);
+    const seedToks = encodeText(seedText);
+    const ctx = seedToks.length > C ? seedToks.slice(-C) : seedToks;
+
+    const out = await generateText(mdl, ctx.length > 0 ? ctx : new Int32Array([2]), 65, 0.75);
+    const raw = decodeTokens(out.slice(ctx.length));
+    const cleaned = cleanOutput(raw);
+
+    // Compose response: retrieved context + generation
+    let response = '';
+    if(rel.length > 0) {
+      const sorted = [...rel].sort((a, b) => b.length - a.length);
+      const composed = sorted.slice(0, 2).join(' ').slice(0, 300);
+      if(composed) response = composed;
+    }
+    if(cleaned && cleaned.length > 15) {
+      const existingWords = new Set(response.toLowerCase().split(/\s+/));
+      const genWords = cleaned.toLowerCase().split(/\s+/);
+      const overlap = genWords.filter(w => existingWords.has(w)).length / Math.max(genWords.length, 1);
+      if(overlap < 0.6) response = response ? response + '\n\n' + cleaned : cleaned;
+      else if(!response) response = cleaned;
+    }
+    if(!response || response.length < 12) {
+      response = 'I don\'t have a specific answer for that yet. Try asking about algorithms, data structures, WebGPU, or JavaScript patterns.';
+    }
+    return response;
+  }
+}
+const Runtime = new AgentRuntime();
+
+</script>
+
+<!-- ═══════════════════════════════════════════════════════════════════════════
+     SPEAR CODE REACT UI
+     ═══════════════════════════════════════════════════════════════════════════ -->
+<script type="text/babel">
+const { useState, useEffect, useRef, useCallback, useReducer } = React;
+
+// ─── THEME ───────────────────────────────────────────────────────────────────
+const T = {
+  bg0: '#0d1117',
+  bg1: '#161b22',
+  bg2: '#21262d',
+  bg3: '#30363d',
+  border: '#30363d',
+  text: '#e6edf3',
+  textMuted: '#7d8590',
+  textDim: '#484f58',
+  teal: '#4dd9c0',
+  purple: '#a78bfa',
+  amber: '#f59e0b',
+  green: '#3fb950',
+  red: '#f85149',
+  blue: '#58a6ff',
+  yellow: '#e3b341',
+};
+
+// ─── GLOBAL CSS ──────────────────────────────────────────────────────────────
+const GlobalCSS = () => (
+  <style>{`
+    * { box-sizing: border-box; }
+    body { font-family: 'JetBrains Mono', 'Fira Code', monospace; }
+    ::-webkit-scrollbar { width: 4px; height: 4px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: ${T.bg3}; border-radius: 2px; }
+    ::-webkit-scrollbar-thumb:hover { background: ${T.textDim}; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes fadeIn { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:translateY(0); } }
+    @keyframes blink { 0%,100% { opacity:1; } 50% { opacity:0; } }
+    @keyframes pulse { 0%,100% { opacity:1; } 50% { opacity:.4; } }
+    .fade-in { animation: fadeIn 0.2s ease; }
+    .blink { animation: blink 1s step-end infinite; }
+    button:active:not(:disabled) { transform: scale(.97); }
+    input:focus, textarea:focus { outline: none; }
+    pre { font-family: inherit; }
+  `}</style>
+);
+
+// ─── HELPERS ─────────────────────────────────────────────────────────────────
+const fileExt = (path) => (path.split('.').pop() || '').toLowerCase();
+const langLabel = (ext) => ({ js:'JavaScript', ts:'TypeScript', py:'Python', rs:'Rust', md:'Markdown', json:'JSON', html:'HTML', css:'CSS' }[ext] || ext.toUpperCase());
+const extColor = (ext) => ({ js: T.yellow, ts: T.blue, py: T.teal, rs: T.amber, md: T.textMuted, json: T.green, html: T.purple, css: T.purple }[ext] || T.textMuted);
+
+// ─── MESSAGE RENDERING ───────────────────────────────────────────────────────
+function ToolOutputBlock({ tool, output }) {
+  const [collapsed, setCollapsed] = useState(false);
+  return (
+    <div style={{ margin: '8px 0', background: T.bg1, border: `1px solid ${T.border}`, borderRadius: 6, overflow: 'hidden' }}>
+      <div onClick={() => setCollapsed(c => !c)}
+        style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px', cursor: 'pointer', userSelect: 'none', background: T.bg2, borderBottom: collapsed ? 'none' : `1px solid ${T.border}` }}>
+        <span style={{ fontSize: 11, color: T.teal }}>⚙</span>
+        <span style={{ fontSize: 11, color: T.teal, fontWeight: 600 }}>{tool}</span>
+        <span style={{ fontSize: 10, color: T.textDim, marginLeft: 'auto' }}>{collapsed ? '▶' : '▼'}</span>
+      </div>
+      {!collapsed && (
+        <pre style={{ margin: 0, padding: '8px 12px', fontSize: 12, color: T.textMuted, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
+          {output}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function CodeBlock({ lang, content, ok }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => { navigator.clipboard?.writeText(content); setCopied(true); setTimeout(() => setCopied(false), 1500); };
+  return (
+    <div style={{ margin: '6px 0', background: T.bg0, border: `1px solid ${ok === false ? T.red + '44' : T.border}`, borderRadius: 6, overflow: 'hidden' }}>
+      <div style={{ display: 'flex', alignItems: 'center', padding: '4px 10px', background: T.bg1, borderBottom: `1px solid ${T.border}` }}>
+        {lang && <span style={{ fontSize: 10, color: extColor(lang), marginRight: 8 }}>{langLabel(lang)}</span>}
+        {ok === false && <span style={{ fontSize: 10, color: T.red }}>Error</span>}
+        {ok === true && <span style={{ fontSize: 10, color: T.green }}>✓ Output</span>}
+        <button onClick={copy} style={{ marginLeft: 'auto', background: 'none', border: 'none', color: T.textMuted, cursor: 'pointer', fontSize: 10, padding: '2px 6px' }}>
+          {copied ? '✓ copied' : 'copy'}
+        </button>
+      </div>
+      <pre style={{ margin: 0, padding: '10px 12px', fontSize: 12, color: ok === false ? T.red : T.text, lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: 400, overflow: 'auto' }}>
+        {content}
+      </pre>
+    </div>
+  );
+}
+
+function FileBlock({ path, content }) {
+  const ext = fileExt(path);
+  const [collapsed, setCollapsed] = useState(content.length > 500);
+  return (
+    <div style={{ margin: '6px 0', border: `1px solid ${T.border}`, borderRadius: 6, overflow: 'hidden' }}>
+      <div onClick={() => setCollapsed(c => !c)} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 12px', background: T.bg2, cursor: 'pointer', userSelect: 'none' }}>
+        <span style={{ fontSize: 11, color: extColor(ext) }}>📄</span>
+        <span style={{ fontSize: 12, color: T.text, fontWeight: 500 }}>{path}</span>
+        <span style={{ fontSize: 10, color: extColor(ext), marginLeft: 4 }}>{langLabel(ext)}</span>
+        <span style={{ fontSize: 10, color: T.textDim, marginLeft: 'auto' }}>{collapsed ? '▶' : '▼'}</span>
+      </div>
+      {!collapsed && (
+        <pre style={{ margin: 0, padding: '10px 12px', fontSize: 12, color: T.text, lineHeight: 1.5, whiteSpace: 'pre-wrap', background: T.bg0, maxHeight: 500, overflow: 'auto' }}>
+          {content}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function MessageBlock({ msg }) {
+  const isUser = msg.role === 'user';
+  const isSystem = msg.role === 'system';
+
+  const renderContent = (m) => {
+    if(m.type === 'code_result') return <CodeBlock ok={m.ok} content={m.content} />;
+    if(m.type === 'file') return <FileBlock path={m.path} content={m.content} />;
+    if(m.type === 'filetree') return <CodeBlock content={m.content} />;
+    if(m.type === 'todo') return (
+      <div style={{ background: T.bg1, border: `1px solid ${T.border}`, borderRadius: 6, padding: '8px 12px' }}>
+        <div style={{ fontSize: 11, color: T.teal, marginBottom: 6, fontWeight: 600 }}>TODO LIST</div>
+        <pre style={{ margin: 0, fontSize: 12, color: T.text, lineHeight: 1.8, whiteSpace: 'pre-wrap' }}>{m.content}</pre>
+      </div>
+    );
+    if(m.type === 'error') return (
+      <div style={{ background: T.red + '15', border: `1px solid ${T.red}44`, borderRadius: 6, padding: '8px 12px', color: T.red, fontSize: 12 }}>
+        ⚠ {m.content}
+      </div>
+    );
+    if(m.type === 'success') return (
+      <div style={{ background: T.green + '15', border: `1px solid ${T.green}44`, borderRadius: 6, padding: '8px 12px', color: T.green, fontSize: 12 }}>
+        ✓ {m.content}
+      </div>
+    );
+    // Tool output blocks
+    if(m.toolResults && m.toolResults.length > 0) return (
+      <div>
+        {m.toolResults.map((r, i) => <ToolOutputBlock key={i} tool={r.tool} output={r.output} />)}
+        {m.content && <div style={{ marginTop: 8, fontSize: 13, color: T.text, lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>{m.content}</div>}
+      </div>
+    );
+    // Format markdown-like content
+    const text = m.content || '';
+    const parts = text.split(/(```[\w]*\n[\s\S]*?```)/g);
+    return (
+      <div style={{ fontSize: 13, color: T.text, lineHeight: 1.75, whiteSpace: 'pre-wrap' }}>
+        {parts.map((part, i) => {
+          const codeMatch = part.match(/^```(\w*)\n([\s\S]*?)```$/);
+          if(codeMatch) return <CodeBlock key={i} lang={codeMatch[1]} content={codeMatch[2]} />;
+          // Render ## headers
+          const formatted = part.split('\n').map((line, j) => {
+            if(line.startsWith('## ')) return <div key={j} style={{ color: T.teal, fontWeight: 700, marginTop: 12, marginBottom: 4, fontSize: 13 }}>{line.slice(3)}</div>;
+            if(line.startsWith('# ')) return <div key={j} style={{ color: T.purple, fontWeight: 700, marginTop: 12, marginBottom: 4, fontSize: 14 }}>{line.slice(2)}</div>;
+            if(line.startsWith('- ') || line.startsWith('• ')) return <div key={j} style={{ paddingLeft: 12 }}>{'• '}{line.slice(2)}</div>;
+            if(line.startsWith('  ') && line.trim().startsWith('/')) return <div key={j} style={{ color: T.teal, paddingLeft: 12 }}>{line}</div>;
+            // Bold **text**
+            const boldParts = line.split(/\*\*([^*]+)\*\*/g);
+            if(boldParts.length > 1) return <div key={j}>{boldParts.map((p, k) => k%2===0 ? p : <strong key={k} style={{color:T.amber}}>{p}</strong>)}</div>;
+            return <div key={j}>{line}</div>;
+          });
+          return <div key={i}>{formatted}</div>;
+        })}
+      </div>
+    );
+  };
+
+  if(isSystem) return (
+    <div className="fade-in" style={{ padding: '6px 20px', borderBottom: `1px solid ${T.border}22`, margin: '4px 0' }}>
+      <div style={{ fontSize: 11, color: T.textDim, fontStyle: 'italic' }}>{renderContent(msg)}</div>
+    </div>
+  );
+
+  return (
+    <div className="fade-in" style={{ padding: '12px 20px', borderBottom: `1px solid ${T.border}22`, display: 'flex', gap: 14, alignItems: 'flex-start' }}>
+      <div style={{ flexShrink: 0, width: 28, height: 28, borderRadius: 6, background: isUser ? T.bg3 : T.teal + '22', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 12, color: isUser ? T.textMuted : T.teal, border: `1px solid ${isUser ? T.border : T.teal + '44'}` }}>
+        {isUser ? '>' : '⚡'}
+      </div>
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 6 }}>
+          <span style={{ fontSize: 11, fontWeight: 600, color: isUser ? T.textMuted : T.teal }}>
+            {isUser ? 'you' : 'spearllm'}
+          </span>
+          <span style={{ fontSize: 10, color: T.textDim }}>{msg.time}</span>
+          {msg.routedTools && msg.routedTools.length > 0 && (
+            <span style={{ fontSize: 10, color: T.textDim }}>
+              via {msg.routedTools.join(', ')}
+            </span>
+          )}
+          {msg.thinkingMs && <span style={{ fontSize: 10, color: T.textDim }}>{(msg.thinkingMs/1000).toFixed(1)}s</span>}
+        </div>
+        {renderContent(msg)}
+      </div>
+    </div>
+  );
+}
+
+// ─── SIDEBAR PANELS ──────────────────────────────────────────────────────────
+function FileTreePanel({ onInsert }) {
+  const [files, setFiles] = useState([]);
+  const [selected, setSelected] = useState(null);
+  const [content, setContent] = useState('');
+
+  const refresh = () => setFiles(VFS._list());
+  useEffect(() => { refresh(); }, []);
+
+  const openFile = (f) => {
+    const r = VFS.read(f);
+    setSelected(f);
+    setContent(r.ok ? r.content : r.error);
+  };
+
+  const extColor = (f) => {
+    const ext = f.split('.').pop();
+    return { js:'#e3b341',ts:'#58a6ff',py:'#4dd9c0',rs:'#f59e0b',md:'#7d8590',json:'#3fb950',html:'#a78bfa',css:'#a78bfa' }[ext] || '#7d8590';
+  };
+
+  return (
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
+      <div style={{ padding: '10px 14px', borderBottom: `1px solid ${T.border}`, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+        <span style={{ fontSize: 11, fontWeight: 600, color: T.textMuted, letterSpacing: '0.08em', textTransform: 'uppercase' }}>Files</span>
+        <button onClick={refresh} style={{ background: 'none', border: 'none', color: T.textDim, cursor: 'pointer', fontSize: 11, padding: '2px 4px' }}>↻</button>
+      </div>
+      <div style={{ flex: 1, overflowY: 'auto', padding: '6px 0' }}>
+        {files.map(f => (
+          <div key={f} onClick={() => openFile(f)}
+            style={{ padding: '4px 14px', cursor: 'pointer', background: selected === f ? T.bg3 + '80' : 'transparent', color: selected === f ? T.text : T.textMuted, fontSize: 12, display: 'flex', alignItems: 'center', gap: 8 }}
+            onMouseEnter={e => { if(selected !== f) e.currentTarget.style.background = T.bg2; }}
+            onMouseLeave={e => { if(selected !== f) e.currentTarget.style.background = 'transparent'; }}>
+            <span style={{ color: extColor(f), fontSize: 10 }}>◆</span>
+            {f}
+          </div>
+        ))}
+      </div>
+      {selected && content !== null && (
+        <div style={{ borderTop: `1px solid ${T.border}`, maxHeight: 220, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          <div style={{ padding: '6px 14px', background: T.bg2, borderBottom: `1px solid ${T.border}`, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 11, color: T.text, flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{selected}</span>
+            <button onClick={() => onInsert && onInsert(`/read ${selected}`)} style={{ background: 'none', border: `1px solid ${T.border}`, color: T.textMuted, cursor: 'pointer', fontSize: 10, padding: '1px 6px', borderRadius: 4 }}>→ chat</button>
+          </div>
+          <pre style={{ margin: 0, padding: '8px 14px', fontSize: 11, color: T.textMuted, overflow: 'auto', flex: 1, lineHeight: 1.5 }}>
+            {content.slice(0, 600)}{content.length > 600 ? '\n...' : ''}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TrainPanel({ gpuModelRef, sel, onSwitchSel, gpuOk, gpuName, onReady }) {
+  const [running, setRunning] = useState(false);
+  const [step, setStep] = useState(0);
+  const [loss, setLoss] = useState(null);
+  const [lossLog, setLossLog] = useState([]);
+  const stopRef = useRef(false);
+
+  const totalSteps = VERSION_CONFIGS[sel]?.TOTAL_STEPS || 4000;
+  const progress = Math.min(1, step / totalSteps);
+
+  const startTraining = useCallback(async () => {
+    if(running) { stopRef.current = true; return; }
+    stopRef.current = false;
+    setRunning(true);
+    const vc = VERSION_CONFIGS[sel];
+    const cpuMd = cpuCreateModel(vc, VOCAB);
+    const isGpu = gpuOk && GPU.ok;
+    if(gpuModelRef.current?.destroy) gpuModelRef.current.destroy();
+    const mdl = isGpu ? new GpuModel(cpuMd) : cpuMd;
+    gpuModelRef.current = mdl;
+    const pairs = buildPairs(makeFullCfg(vc));
+    let pairIdx = 0;
+    let localStep = 0;
+
+    const tick = async () => {
+      if(stopRef.current) { setRunning(false); return; }
+      const { input, target } = pairs[pairIdx % pairs.length]; pairIdx++;
+      const lr = getLR(localStep, vc);
+      let loss_;
+      if(isGpu) {
+        const { cache } = await mdl.forwardGPU(input);
+        const { loss: l, grads } = cpuBackward(mdl, cache, target);
+        loss_ = l; mdl.writeGrads(grads); mdl.adamStep(lr, (cpuMd.step||0) + 1);
+        cpuMd.step = (cpuMd.step||0) + 1; cpuMd.trainedSteps = cpuMd.step;
+      } else {
+        const { cache } = await cpuForwardPass(mdl, input);
+        const { loss: l, grads } = cpuBackward(mdl, cache, target);
+        loss_ = l; cpuAdamUpdate(mdl, grads, lr);
+      }
+      localStep++; loss_ = parseFloat(loss_.toFixed(4));
+      setStep(cpuMd.trainedSteps); setLoss(loss_);
+      setLossLog(prev => [...prev.slice(-199), { step: cpuMd.trainedSteps, loss: loss_ }]);
+      if(cpuMd.trainedSteps % 10 === 0) await saveCkpt(isGpu ? mdl : { cpu: mdl }, []);
+      if(cpuMd.trainedSteps >= 100) onReady && onReady(true);
+      if(cpuMd.trainedSteps < vc.TOTAL_STEPS && !stopRef.current) requestAnimationFrame(tick);
+      else { setRunning(false); if(cpuMd.trainedSteps >= vc.TOTAL_STEPS) onReady && onReady(true); }
+    };
+    requestAnimationFrame(tick);
+  }, [running, sel, gpuOk]);
+
+  return (
+    <div style={{ padding: '20px', color: T.text, height: '100%', overflowY: 'auto' }}>
+      <div style={{ marginBottom: 20 }}>
+        <div style={{ fontSize: 13, color: T.teal, fontWeight: 600, marginBottom: 4 }}>SpearLLM Training</div>
+        <div style={{ fontSize: 11, color: T.textMuted }}>Train the model locally in your browser. No data leaves your device.</div>
+      </div>
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 6 }}>Model Size</div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          {['s','m','l'].map(v => (
+            <button key={v} onClick={() => !running && onSwitchSel(v)}
+              disabled={running}
+              style={{ padding: '6px 16px', borderRadius: 6, border: `1px solid ${sel===v ? VERSION_CONFIGS[v].color : T.border}`, background: sel===v ? VERSION_CONFIGS[v].color + '22' : T.bg2, color: sel===v ? VERSION_CONFIGS[v].color : T.textMuted, cursor: running ? 'not-allowed' : 'pointer', fontSize: 12 }}>
+              {v.toUpperCase()} · {VERSION_CONFIGS[v].label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div style={{ marginBottom: 16 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, fontSize: 11, color: T.textMuted }}>
+          <span>Progress</span>
+          <span>{step} / {totalSteps} steps</span>
+        </div>
+        <div style={{ height: 6, background: T.bg3, borderRadius: 3, overflow: 'hidden' }}>
+          <div style={{ width: (progress * 100) + '%', height: '100%', background: VERSION_CONFIGS[sel]?.color || T.teal, borderRadius: 3, transition: 'width 0.3s' }} />
+        </div>
+        {loss !== null && <div style={{ marginTop: 6, fontSize: 11, color: T.textMuted }}>Loss: <span style={{ color: loss < 2 ? T.green : loss < 3.5 ? T.amber : T.red }}>{loss}</span></div>}
+      </div>
+      <button onClick={startTraining}
+        style={{ padding: '10px 24px', borderRadius: 8, border: 'none', background: running ? T.red + '22' : T.teal + '22', color: running ? T.red : T.teal, cursor: 'pointer', fontSize: 13, fontWeight: 600, border: `1px solid ${running ? T.red + '44' : T.teal + '44'}`, fontFamily: 'inherit', width: '100%', marginBottom: 16 }}>
+        {running ? '⏹ Stop Training' : '▶ Start Training'}
+      </button>
+      {lossLog.length > 0 && (
+        <div style={{ background: T.bg0, border: `1px solid ${T.border}`, borderRadius: 6, padding: '10px 14px' }}>
+          <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 8 }}>Loss History</div>
+          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 1, height: 60 }}>
+            {lossLog.slice(-80).map((p, i) => {
+              const h = Math.min(1, Math.max(0.02, (5 - p.loss) / 5));
+              return <div key={i} style={{ flex: 1, height: (h * 52 + 4) + 'px', background: p.loss < 2 ? T.green : p.loss < 3.5 ? T.amber : T.red, borderRadius: '1px 1px 0 0', opacity: 0.7 + i / lossLog.slice(-80).length * 0.3 }} />;
+            })}
+          </div>
+        </div>
+      )}
+      <div style={{ marginTop: 16, padding: '10px 14px', background: T.bg0, border: `1px solid ${T.border}`, borderRadius: 6 }}>
+        <div style={{ fontSize: 11, color: T.textMuted, marginBottom: 6 }}>Backend</div>
+        <div style={{ fontSize: 12, color: gpuOk ? T.green : T.amber }}>
+          {gpuOk ? `⚡ ${gpuName} (WebGPU)` : '🔲 CPU Mode'}
+        </div>
+        <div style={{ fontSize: 11, color: T.textDim, marginTop: 4 }}>
+          {gpuOk ? 'GPU matmuls + GPU Adam optimizer' : 'Software fallback — slower but functional'}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── INPUT BAR ───────────────────────────────────────────────────────────────
+function InputBar({ onSend, disabled, busy }) {
+  const [val, setVal] = useState('');
+  const [suggestions, setSuggestions] = useState([]);
+  const [selIdx, setSelIdx] = useState(0);
+  const textRef = useRef(null);
+
+  const allCmds = Object.keys(COMMANDS).map(k => '/' + k);
+
+  useEffect(() => {
+    if(val.startsWith('/')) {
+      const partial = val.toLowerCase();
+      setSuggestions(allCmds.filter(c => c.startsWith(partial)));
+      setSelIdx(0);
+    } else setSuggestions([]);
+  }, [val]);
+
+  const send = () => {
+    const v = val.trim();
+    if(!v || disabled || busy) return;
+    onSend(v);
+    setVal('');
+    setSuggestions([]);
+  };
+
+  const handleKey = (e) => {
+    if(e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); if(suggestions.length > 0) { setVal(suggestions[selIdx] + ' '); setSuggestions([]); } else send(); }
+    if(e.key === 'ArrowUp' && suggestions.length > 0) { e.preventDefault(); setSelIdx(i => Math.max(0, i-1)); }
+    if(e.key === 'ArrowDown' && suggestions.length > 0) { e.preventDefault(); setSelIdx(i => Math.min(suggestions.length-1, i+1)); }
+    if(e.key === 'Escape') setSuggestions([]);
+    if(e.key === 'Tab' && suggestions.length > 0) { e.preventDefault(); setVal(suggestions[selIdx] + ' '); setSuggestions([]); }
+  };
+
+  return (
+    <div style={{ position: 'relative', padding: '12px 16px', background: T.bg1, borderTop: `1px solid ${T.border}` }}>
+      {suggestions.length > 0 && (
+        <div style={{ position: 'absolute', bottom: '100%', left: 16, right: 16, background: T.bg2, border: `1px solid ${T.border}`, borderRadius: 8, overflow: 'hidden', marginBottom: 4, boxShadow: '0 -8px 24px rgba(0,0,0,.4)' }}>
+          {suggestions.map((s, i) => {
+            const cmd = COMMANDS[s.slice(1)];
+            return (
+              <div key={s} onClick={() => { setVal(s + ' '); textRef.current?.focus(); setSuggestions([]); }}
+                style={{ padding: '7px 14px', cursor: 'pointer', background: i === selIdx ? T.bg3 : 'transparent', display: 'flex', alignItems: 'center', gap: 12 }}>
+                <span style={{ fontSize: 12, color: T.teal, fontWeight: 600, width: 120 }}>{s}</span>
+                {cmd && <span style={{ fontSize: 11, color: T.textMuted }}>{cmd.description}</span>}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
+        <div style={{ flex: 1, background: T.bg0, border: `1px solid ${T.border}`, borderRadius: 8, padding: '8px 12px', display: 'flex', alignItems: 'center' }}>
+          <span style={{ color: T.teal, marginRight: 8, fontSize: 13, flexShrink: 0 }}>{'>'}</span>
+          <textarea ref={textRef} value={val}
+            onChange={e => setVal(e.target.value)}
+            onKeyDown={handleKey}
+            disabled={disabled || busy}
+            placeholder={busy ? 'SpearLLM is thinking...' : 'Ask me anything, or type / for commands'}
+            rows={1}
+            style={{ flex: 1, background: 'none', border: 'none', color: disabled ? T.textDim : T.text, fontSize: 13, lineHeight: 1.6, fontFamily: 'inherit', resize: 'none', maxHeight: 120, overflow: 'auto' }} />
+        </div>
+        <button onClick={send} disabled={disabled || busy || !val.trim()}
+          style={{ padding: '10px 16px', borderRadius: 8, border: `1px solid ${disabled||busy||!val.trim() ? T.border : T.teal + '66'}`, background: disabled||busy||!val.trim() ? T.bg2 : T.teal + '18', color: disabled||busy||!val.trim() ? T.textDim : T.teal, cursor: disabled||busy||!val.trim() ? 'not-allowed' : 'pointer', fontSize: 13, fontFamily: 'inherit', fontWeight: 600, transition: 'all .15s' }}>
+          {busy ? <span style={{ display: 'inline-block', width: 14, height: 14, border: `2px solid ${T.teal}33`, borderTopColor: T.teal, borderRadius: '50%', animation: 'spin 0.7s linear infinite' }} /> : '↑'}
+        </button>
+      </div>
+      {!disabled && (
+        <div style={{ marginTop: 6, fontSize: 10, color: T.textDim }}>
+          Enter to send · Shift+Enter for newline · Tab to autocomplete commands
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── STATUS BAR ──────────────────────────────────────────────────────────────
+function StatusBar({ ver, trainedSteps, gpuName, turns, busy }) {
+  const vc = VERSION_CONFIGS[ver] || {};
+  return (
+    <div style={{ height: 28, background: T.bg0, borderTop: `1px solid ${T.border}`, display: 'flex', alignItems: 'center', padding: '0 16px', gap: 16, flexShrink: 0 }}>
+      <span style={{ fontSize: 10, color: vc.color || T.teal, fontWeight: 600 }}>
+        ⚡ SpearLLM-{ver?.toUpperCase()} · {vc.label}
+      </span>
+      <span style={{ fontSize: 10, color: T.textDim }}>steps: {trainedSteps}</span>
+      <span style={{ fontSize: 10, color: gpuName ? T.green : T.amber }}>{gpuName ? `GPU: ${gpuName}` : 'CPU'}</span>
+      <span style={{ fontSize: 10, color: T.textDim }}>turns: {turns}</span>
+      <span style={{ fontSize: 10, color: T.textDim, marginLeft: 'auto' }}>
+        vocab: {VOCAB} · {VFS._list().length} files
+      </span>
+      {busy && <span style={{ fontSize: 10, color: T.teal, animation: 'pulse 1s infinite' }}>generating...</span>}
+    </div>
+  );
+}
+
+// ─── MAIN APP ────────────────────────────────────────────────────────────────
+function SpearCode() {
+  const [gpuOk, setGpuOk] = useState(false);
+  const [gpuName, setGpuName] = useState('');
+  const [sel, setSel] = useState('s');
+  const [ready, setReady] = useState(false);
+  const [messages, setMessages] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [panel, setPanel] = useState('chat'); // 'chat' | 'train' | 'files'
+  const [trainedSteps, setTrainedSteps] = useState(0);
+  const gpuModelRef = useRef(null);
+  const messagesEndRef = useRef(null);
+
+  const turns = messages.filter(m => m.role === 'user').length;
+
+  // ── Init GPU ──────────────────────────────────────────────────────────────
+  useEffect(() => {
+    (async () => {
+      const ok = await GPU.init();
+      setGpuOk(ok);
+      if(ok) setGpuName(GPU.adapterInfo);
+
+      // Auto-load checkpoint
+      for(const v of ['s','m','l']) {
+        if(await hasCkptAsync(v)) {
+          const vc = VERSION_CONFIGS[v];
+          const cpuMd = cpuCreateModel(vc, VOCAB);
+          const mdl = ok ? new GpuModel(cpuMd) : cpuMd;
+          const meta = await loadCkpt(ok ? mdl : { cpu: cpuMd });
+          if(meta) {
+            if(gpuModelRef.current?.destroy) gpuModelRef.current.destroy();
+            gpuModelRef.current = mdl;
+            setSel(v);
+            setTrainedSteps(cpuMd.trainedSteps || 0);
+            if(cpuMd.trainedSteps >= 100) setReady(true);
+            addSystemMessage(`✓ Loaded SpearLLM-${v.toUpperCase()} checkpoint (${cpuMd.trainedSteps} steps)`);
+          }
+          break;
+        }
+      }
+    })();
+  }, []);
+
+  // ── Auto-scroll ───────────────────────────────────────────────────────────
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  // ── Welcome message ───────────────────────────────────────────────────────
+  useEffect(() => {
+    setMessages([{
+      id: rndHex(4),
+      role: 'assistant',
+      type: 'text',
+      time: now(),
+      content: `Welcome to **Spear Code** — a browser-native coding agent powered exclusively by SpearLLM.
+
+## Getting Started
+  /help      See all commands and tools
+  /train     Train SpearLLM (required before chatting)
+  /files     Browse the virtual file system
+  /run       Execute JavaScript code
+
+Type naturally to chat with SpearLLM, or use slash commands for direct tool access.
+All computation runs locally — no external API calls.`
+    }]);
+  }, []);
+
+  const now = () => new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+  const addSystemMessage = (text) => {
+    setMessages(prev => [...prev, { id: rndHex(4), role: 'system', type: 'text', content: text, time: now() }]);
+  };
+
+  const handleInsert = useCallback((text) => {
+    // Insert text into input — used by file tree panel
+  }, []);
+
+  // ── Handle save/load actions ──────────────────────────────────────────────
+  const handleSave = async () => {
+    const mdl = gpuModelRef.current;
+    if(!mdl) { addSystemMessage('No model loaded. Train first.'); return; }
+    const ok = await saveCkpt(mdl, []);
+    addSystemMessage(ok ? '✓ Checkpoint saved to IndexedDB' : '✗ Save failed');
+  };
+
+  const handleLoad = async () => {
+    for(const v of ['s','m','l']) {
+      if(await hasCkptAsync(v)) {
+        const vc = VERSION_CONFIGS[v];
+        const cpuMd = cpuCreateModel(vc, VOCAB);
+        const mdl = gpuOk ? new GpuModel(cpuMd) : cpuMd;
+        const meta = await loadCkpt(gpuOk ? mdl : { cpu: cpuMd });
+        if(meta) {
+          if(gpuModelRef.current?.destroy) gpuModelRef.current.destroy();
+          gpuModelRef.current = mdl;
+          setSel(v); setTrainedSteps(cpuMd.trainedSteps || 0);
+          if(cpuMd.trainedSteps >= 100) setReady(true);
+          addSystemMessage(`✓ Loaded SpearLLM-${v.toUpperCase()} (${cpuMd.trainedSteps} steps)`);
+          return;
+        }
+      }
+    }
+    addSystemMessage('No checkpoint found. Train the model first.');
+  };
+
+  // ── Main message handler ──────────────────────────────────────────────────
+  const handleSend = useCallback(async (input) => {
+    if(busy) return;
+    const userMsg = { id: rndHex(4), role: 'user', type: 'text', content: input, time: now() };
+    setMessages(prev => [...prev, userMsg]);
+    Runtime.addHistory('user', input);
+    Runtime.turns++;
+
+    // ── Slash command handler ──────────────────────────────────────────────
+    if(input.startsWith('/')) {
+      const parts = input.slice(1).split(' ');
+      const cmdName = parts[0].toLowerCase();
+      const args = parts.slice(1);
+      const cmd = COMMANDS[cmdName];
+
+      if(cmd) {
+        const ctx = { ver: sel, trainedSteps: (gpuModelRef.current?.cpu || gpuModelRef.current)?.trainedSteps || 0, turns, gpuName };
+        const result = cmd.execute(args, ctx);
+
+        if(result.type === 'clear') { setMessages([]); Runtime.history = []; return; }
+        if(result.type === 'reset') { setMessages([]); Runtime.history = []; Runtime.turns = 0; setMessages([{ id: rndHex(4), role: 'system', type: 'text', content: result.content, time: now() }]); return; }
+        if(result.type === 'open_panel') { setPanel('train'); addSystemMessage(result.content); return; }
+        if(result.type === 'switch_model') {
+          setSel(result.ver); addSystemMessage(result.content);
+          const vc = VERSION_CONFIGS[result.ver];
+          const cpuMd = cpuCreateModel(vc, VOCAB);
+          const mdl = gpuOk ? new GpuModel(cpuMd) : cpuMd;
+          if(gpuModelRef.current?.destroy) gpuModelRef.current.destroy();
+          gpuModelRef.current = mdl;
+          setReady(false); setTrainedSteps(0); return;
+        }
+        if(result.type === 'action') {
+          if(result.action === 'save') await handleSave();
+          if(result.action === 'load') await handleLoad();
+          return;
+        }
+        setMessages(prev => [...prev, { id: rndHex(4), role: 'assistant', ...result, time: now() }]);
+        return;
+      }
+
+      // Unknown command
+      setMessages(prev => [...prev, { id: rndHex(4), role: 'system', type: 'error', content: `Unknown command: /${cmdName}. Type /help for all commands.`, time: now() }]);
+      return;
+    }
+
+    // ── Natural language message ───────────────────────────────────────────
+    if(!ready && !gpuModelRef.current) {
+      setMessages(prev => [...prev, { id: rndHex(4), role: 'assistant', type: 'text', content: `SpearLLM hasn't been trained yet. Type **/train** or click the Train tab to get started. Training takes a few minutes and runs entirely in your browser.`, time: now() }]);
+      return;
+    }
+
+    setBusy(true);
+    const t0 = Date.now();
+
+    try {
+      // Route prompt to tools
+      const routedTools = routePrompt(input, 2);
+      const toolResults = await Runtime.runTools(input);
+
+      const mdl = gpuModelRef.current;
+      let response;
+      if(mdl) {
+        response = await Runtime.respond(mdl, input, toolResults);
+      } else {
+        const rel = retrieve(input, 3);
+        response = rel.length > 0 ? rel.slice(0, 2).join(' ') : 'Please train SpearLLM first for better responses.';
+      }
+
+      Runtime.addHistory('assistant', response);
+      const thinkingMs = Date.now() - t0;
+      setMessages(prev => [...prev, {
+        id: rndHex(4), role: 'assistant', type: 'response',
+        content: response, toolResults, routedTools, thinkingMs, time: now()
+      }]);
+    } catch(e) {
+      console.error(e);
+      setMessages(prev => [...prev, { id: rndHex(4), role: 'system', type: 'error', content: `Error: ${e.message}`, time: now() }]);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, ready, sel, gpuOk, gpuName, turns]);
+
+  const handleReady = useCallback((v) => {
+    setReady(v);
+    const mdl = gpuModelRef.current;
+    if(mdl) setTrainedSteps((mdl.cpu || mdl).trainedSteps || 0);
+  }, []);
+
+  // ─── LAYOUT ────────────────────────────────────────────────────────────────
+  return (
+    <div style={{ display: 'flex', height: '100vh', background: T.bg0, color: T.text, fontFamily: "'JetBrains Mono', monospace", overflow: 'hidden' }}>
+      <GlobalCSS />
+
+      {/* ── Left Sidebar ── */}
+      <div style={{ width: 220, background: T.bg1, borderRight: `1px solid ${T.border}`, display: 'flex', flexDirection: 'column', flexShrink: 0 }}>
+        {/* Logo */}
+        <div style={{ padding: '14px 16px 10px', borderBottom: `1px solid ${T.border}` }}>
+          <div style={{ fontSize: 14, fontWeight: 700, color: T.teal, letterSpacing: '-0.02em' }}>⚡ spear code</div>
+          <div style={{ fontSize: 10, color: T.textDim, marginTop: 2 }}>powered by SpearLLM</div>
+        </div>
+
+        {/* Nav */}
+        <div style={{ padding: '8px 8px 0' }}>
+          {[['chat','💬','Chat'],['train','⚡','Train'],['files','📁','Files']].map(([id, icon, label]) => (
+            <button key={id} onClick={() => setPanel(id)}
+              style={{ width: '100%', textAlign: 'left', padding: '7px 12px', borderRadius: 6, border: 'none', background: panel === id ? T.teal + '18' : 'transparent', color: panel === id ? T.teal : T.textMuted, cursor: 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'inherit', marginBottom: 2 }}>
+              <span style={{ fontSize: 13 }}>{icon}</span>{label}
+            </button>
+          ))}
+        </div>
+
+        {/* Model info */}
+        <div style={{ marginTop: 'auto', padding: '12px 14px', borderTop: `1px solid ${T.border}` }}>
+          <div style={{ fontSize: 10, color: T.textDim, marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.08em' }}>Model</div>
+          <div style={{ display: 'flex', gap: 4 }}>
+            {['s','m','l'].map(v => (
+              <button key={v} onClick={() => { if(!busy) { setMessages(prev => [...prev, {id:rndHex(4),role:'system',type:'success',content:`Switched to SpearLLM-${v.toUpperCase()}`,time:now()}]); } }}
+                style={{ flex: 1, padding: '4px 0', borderRadius: 4, border: `1px solid ${sel===v ? VERSION_CONFIGS[v].color + '88' : T.border}`, background: sel===v ? VERSION_CONFIGS[v].color + '22' : T.bg2, color: sel===v ? VERSION_CONFIGS[v].color : T.textDim, cursor: 'pointer', fontSize: 10, fontFamily: 'inherit' }}>
+                {v.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <div style={{ marginTop: 8, fontSize: 11, color: ready ? T.green : T.amber }}>
+            {ready ? `✓ ${trainedSteps} steps trained` : 'Not trained yet'}
+          </div>
+          <div style={{ marginTop: 4, fontSize: 10, color: gpuOk ? T.green : T.textDim }}>
+            {gpuOk ? `⚡ ${gpuName.slice(0,20)}` : '🔲 CPU mode'}
+          </div>
+        </div>
+      </div>
+
+      {/* ── Main Content ── */}
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        {panel === 'chat' && (
+          <>
+            {/* Messages */}
+            <div style={{ flex: 1, overflowY: 'auto', paddingBottom: 8 }}>
+              {messages.map(m => <MessageBlock key={m.id} msg={m} />)}
+              {busy && (
+                <div style={{ padding: '12px 20px', display: 'flex', gap: 14, alignItems: 'center' }}>
+                  <div style={{ width: 28, height: 28, borderRadius: 6, background: T.teal + '22', display: 'flex', alignItems: 'center', justifyContent: 'center', border: `1px solid ${T.teal + '44'}` }}>
+                    <span style={{ display: 'inline-block', width: 12, height: 12, border: `2px solid ${T.teal}33`, borderTopColor: T.teal, borderRadius: '50%', animation: 'spin 0.7s linear infinite' }} />
+                  </div>
+                  <span style={{ fontSize: 12, color: T.textDim }}>SpearLLM is generating...</span>
+                </div>
+              )}
+              <div ref={messagesEndRef} />
+            </div>
+            <InputBar onSend={handleSend} disabled={false} busy={busy} />
+          </>
+        )}
+
+        {panel === 'train' && (
+          <TrainPanel
+            gpuModelRef={gpuModelRef}
+            sel={sel}
+            onSwitchSel={setSel}
+            gpuOk={gpuOk}
+            gpuName={gpuName}
+            onReady={handleReady}
+          />
+        )}
+
+        {panel === 'files' && (
+          <div style={{ flex: 1, overflowY: 'auto' }}>
+            <FileTreePanel onInsert={handleInsert} />
+          </div>
+        )}
+      </div>
+
+      <StatusBar ver={sel} trainedSteps={trainedSteps} gpuName={gpuName} turns={turns} busy={busy} />
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(SpearCode));
+</script>
+</body>
+</html>
